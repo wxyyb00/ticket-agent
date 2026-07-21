@@ -1,0 +1,213 @@
+import { useEffect, useState } from 'react'
+import { rank, getTiers, getShowDates, getWatchlist, addWatch, removeWatch, positionKey, getEventPosters } from '../api.js'
+import SourceViewer from './SourceViewer.jsx'
+import SourceThumb from './SourceThumb.jsx'
+import WishPool from './WishPool.jsx'
+
+// 找位置：日期 + 分层偏好(分区代码) + 预算 → 排序 → 最优卡片(含加价倍数) + 榜单 + 溯源。
+export default function RankPage({ event }) {
+  // 许愿池：数组顺序 = 优先级（index 0 = 最想要），后端 rankListings 就是这么消费的
+  const [tiers, setTiers] = useState([])
+  const [posters, setPosters] = useState([])   // 座位图/官方海报，挑位置时对照看
+  const [showMap, setShowMap] = useState(false)
+  const [zoom, setZoom] = useState(null)
+  const [budget, setBudget] = useState('')
+  const [showDate, setShowDate] = useState('')
+  const [dates, setDates] = useState([])
+  const [sections, setSections] = useState([])
+  const [result, setResult] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  const [src, setSrc] = useState(null)
+  const [watched, setWatched] = useState(new Set())
+
+  useEffect(() => {
+    setResult(null)
+    getTiers(event.id).then(setSections).catch(() => setSections([]))
+    getShowDates(event.id).then((ds) => { setDates(ds); setShowDate(ds[0] || '') }).catch(() => setDates([]))
+    getWatchlist(event.id).then((ks) => setWatched(new Set(ks))).catch(() => setWatched(new Set()))
+    getEventPosters(event.id).then(setPosters).catch(() => setPosters([]))
+  }, [event.id])
+
+  async function toggleWatch(r) {
+    const key = positionKey(r)
+    const next = new Set(watched)
+    try {
+      if (watched.has(key)) { await removeWatch(event.id, key); next.delete(key) }
+      else { await addWatch(event.id, key); next.add(key) }
+      setWatched(next)
+    } catch (e) { setErr(e.message) }
+  }
+  const StarBtn = ({ r, light }) => {
+    const on = watched.has(positionKey(r))
+    return (
+      <button className="star-btn" title={on ? '已关注（取消）' : '加入价格追踪'}
+        style={light ? { color: '#fff' } : undefined} onClick={() => toggleWatch(r)}>
+        {on ? '★' : '☆'}
+      </button>
+    )
+  }
+
+  async function run() {
+    setBusy(true); setErr(null)
+    try {
+      // 只提交填了区的档：空档在后端 matchTier 里所有维度通配 = 匹配一切，
+      // 排在前面会把全部挂单吃进首选层，让排序失去意义。
+      const cleanTiers = tiers
+        .filter((t) => String(t.section || '').trim())
+        .map((t) => ({
+          section: t.section.trim(),
+          row_max: t.row_max ? Number(t.row_max) : undefined,
+        }))
+      const r = await rank({ event_id: event.id, budget: budget ? Number(budget) : null, tiers: cleanTiers, show_date: showDate || null })
+      setResult(r)
+    } catch (e) { setErr(e.message) } finally { setBusy(false) }
+  }
+
+  const sectionOptions = [...new Set(sections.map((s) => s.section).filter(Boolean))]
+
+  return (
+    <div>
+      <div className="card">
+        <h2>找性价比最高的位置 · {event.artist}</h2>
+        <div className="muted">
+          按优先级填几档心仪分区(越靠上越想要)+ 预算。系统在预算内、优先满足高优先级，同档挑最便宜 = 性价比最优。
+          {sections.length > 0 ? '（分区候选来自官方海报；加价倍数已把票面按汇率折成人民币）' : '（没有官方原价则不显示加价倍数）'}
+        </div>
+
+        {dates.length > 0 && (
+          <div className="row" style={{ marginTop: 14 }}>
+            <label className="field">场次日期
+              <select className="inp" value={showDate} onChange={(e) => setShowDate(e.target.value)}>
+                <option value="">全部日期</option>
+                {dates.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+            </label>
+          </div>
+        )}
+
+        {/* 座位图：挑位置时得对着图看分区在哪。默认折叠，手机上别把结果挤下去。 */}
+        {posters.length > 0 && (
+          <div style={{ marginTop: 14 }}>
+            <button className="btn sm" onClick={() => setShowMap(!showMap)}>
+              🗺 座位图{showMap ? ' ▲' : ` ▼（${posters.length} 张）`}
+            </button>
+            {showMap && (
+              <div className="thumb-row" style={{ marginTop: 10 }}>
+                {posters.map((p) => (
+                  <img key={p.id} className="poster-thumb thumb-240" src={p.file_url} alt="座位图"
+                    onClick={() => setZoom(p.file_url)} />
+                ))}
+              </div>
+            )}
+            {showMap && <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>🔍 点图放大</div>}
+          </div>
+        )}
+
+        <div style={{ marginTop: 16 }}>
+          <div className="section-title">🪄 许愿池 <span className="muted" style={{ fontWeight: 400 }}>· 越靠前越想要，拖动换顺序</span></div>
+          <WishPool value={tiers} onChange={setTiers} options={sectionOptions} />
+          <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+            提示：字母排(如 AH/BG)会尽力估算名次，可能不精确；这类分区建议"排数上限"留空，靠分区+备注判断。
+          </div>
+        </div>
+
+        <div className="row" style={{ marginTop: 18 }}>
+          <label className="field" style={{ maxWidth: 200 }}>预算上限（元 CNY）
+            <input className="inp" type="number" value={budget} onChange={(e) => setBudget(e.target.value)} placeholder="如 20000" />
+          </label>
+          <div className="spacer" />
+          <button className="btn primary" onClick={run} disabled={busy} style={{ alignSelf: 'flex-end' }}>
+            {busy ? <span className="spin" /> : '🔍 找最优位置'}
+          </button>
+        </div>
+        {err && <div className="notice err" style={{ marginTop: 12 }}>{err}</div>}
+      </div>
+
+      {result && result.top && (
+        <div className="card best">
+          <div className="muted">🏆 性价比最优（{result.top.matched_tier_label}）{result.top.show_date ? ` · ${result.top.show_date}` : ''}</div>
+          <div className="seat">{result.top.section} {fmtRow(result.top)}{result.top.note ? ` · ${result.top.note}` : ''}</div>
+          <div className="price">¥{result.top.price}</div>
+          <div className="row" style={{ alignItems: 'center', gap: 12, marginTop: 10 }}>
+            <SourceThumb fileUrl={result.top.file_url} bbox={result.top.source_bbox} width={180} height={44}
+              onClick={() => setSrc(result.top)} fallbackText={result.top.source_excerpt} title="点击看来源截图" />
+            <div className="chips" style={{ marginTop: 0 }}>
+              {result.top.markup && <span className="chip">加价 {result.top.markup}× （原价≈¥{result.top.face_cny}）</span>}
+              {result.top.seller_label && <span className="chip">{result.top.seller_label}</span>}
+              <StarBtn r={result.top} light />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {result && (
+        <div className="card">
+          <div className="row">
+            <h2>完整榜单</h2>
+            <div className="spacer" />
+            <span className="muted">
+              命中 {result.counts.matchedWithinBudget} 条（共 {result.counts.total} 个位置）
+              {result.counts.matchedOverBudget > 0 && ` · 另有 ${result.counts.matchedOverBudget} 条超预算`}
+            </span>
+          </div>
+          {result.ranked.length === 0 ? (
+            <div className="empty">预算内没有符合偏好的位置。放宽偏好/提高预算，或先去「上传报价」录入更多表格。</div>
+          ) : (
+            <div className="table-scroll">
+              <table className="grid">
+                <thead><tr><th></th><th>来源截图</th><th>优先级</th>{dates.length > 0 && <th>日期</th>}<th>位置</th><th>售价¥</th>{result.hasFaceValue && <th>原价≈¥</th>}{result.hasFaceValue && <th>加价</th>}<th>备注</th></tr></thead>
+                <tbody>
+                  {result.ranked.map((r) => (
+                    <tr key={r.id}>
+                      <td><StarBtn r={r} /></td>
+                      <td><SourceThumb fileUrl={r.file_url} bbox={r.source_bbox} width={150} height={40} onClick={() => setSrc(r)} fallbackText={r.source_excerpt} title="点击看来源截图" /></td>
+                      <td><span className="badge accent">{r.matched_tier_label}</span></td>
+                      {dates.length > 0 && <td className="muted">{r.show_date || '—'}</td>}
+                      <td><b>{r.section}</b> {fmtRow(r)}</td>
+                      <td><b>¥{r.price}</b></td>
+                      {result.hasFaceValue && <td className="muted">{r.face_cny ? `¥${r.face_cny}` : '—'}</td>}
+                      {result.hasFaceValue && <td>{r.markup ? <span className={`badge ${r.markup >= 4 ? 'bad' : r.markup >= 2.5 ? 'warn' : 'good'}`}>{r.markup}×</span> : '—'}</td>}
+                      <td className="muted">{r.note || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {result.overBudget?.length > 0 && (
+            <>
+              <div className="section-title" style={{ marginTop: 20 }}>超预算但符合偏好（参考 / 加预算）</div>
+              <div className="table-scroll">
+                <table className="grid">
+                  <tbody>
+                    {result.overBudget.map((r) => (
+                      <tr key={r.id}>
+                        <td><span className="badge dim">{r.matched_tier_label}</span></td>
+                        <td><b>{r.section}</b> {fmtRow(r)}</td>
+                        <td><b>¥{r.price}</b></td>
+                        <td>{r.markup ? <span className="badge warn">{r.markup}×</span> : ''}</td>
+                        <td className="muted">{r.note || ''}</td>
+                        <td><button className="src-link" onClick={() => setSrc(r)}>🔎</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {zoom && (
+        <div className="zoom-overlay" onClick={() => setZoom(null)}><img src={zoom} alt="座位图放大" /></div>
+      )}
+      {src && <SourceViewer uploadId={src.upload_id} excerpt={src.source_excerpt} bbox={src.source_bbox} onClose={() => setSrc(null)} />}
+    </div>
+  )
+}
+
+function fmtRow(r) {
+  return r.row_label ? `${r.row_label}排` : ''
+}

@@ -1,0 +1,195 @@
+// 座位归一化：把五花八门的原始写法拍平成可比较的结构化字段。
+// 全部纯函数，便于单测。真实数据来自泰国场馆（分区代码 A2/B2/SM、字母排 AH/BG），
+// 也兼容通用中文写法（内场1区/前5排）。
+
+const CN_NUM = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
+
+export function toNumber(raw) {
+  if (raw == null) return null
+  const s = String(raw).trim()
+  if (s === '') return null
+  if (/^\d+$/.test(s)) return Number(s)
+  const m = s.match(/[零一二两三四五六七八九十]+/)
+  if (!m) return null
+  const t = m[0]
+  if (!t.includes('十')) {
+    if (t.length === 1) return CN_NUM[t] ?? null
+    return [...t].reduce((acc, c) => acc * 10 + (CN_NUM[c] ?? 0), 0)
+  }
+  const [a, b] = t.split('十')
+  const tens = a === '' ? 1 : CN_NUM[a] ?? 0
+  const ones = b === '' ? 0 : CN_NUM[b] ?? 0
+  return tens * 10 + ones
+}
+
+// 分区代码保持原样（大写去空格）：A2 / B2 / SM / R / 内场1区 等。
+export function normalizeSection(raw) {
+  const s = String(raw ?? '').trim().replace(/\s+/g, '')
+  if (s === '') return null
+  // 纯字母数字代码 → 统一大写
+  if (/^[A-Za-z]+\d*$/.test(s)) return s.toUpperCase()
+  // 区代码的中文量词后缀 → 剥掉："A1区"/"A1區" → "A1"。
+  // 模型对同一个区会时而写 "A1" 时而写 "A1区"（同一场 PPW 里两种写法并存），
+  // 而 attachFace 查 event_tiers 是**精确匹配**，带后缀的那些查不到原价 → 加价倍数整列空掉。
+  // 只在剥掉后仍是纯代码时才剥，"内场1区"/"山顶区" 这类本身就是中文区名的保持原样。
+  const bare = s.match(/^([A-Za-z]+\d*)\s*[区區]$/)
+  if (bare) return bare[1].toUpperCase()
+  return s
+}
+
+// ── 复合 section 拆分 ──────────────────────────────────────────────
+// 模型经常把一个票种覆盖的多个区塞进一个 section 字段（加了 tier_name 之后尤其明显，
+// 因为输出单位从"一个区"变成了"一个票种"）。实测两个模型都会：
+//   qwen-vl-max   → "F1,F3,F4,...,F20"      （逗号枚举）
+//   qwen3-vl-plus → "F1-F8, F10-F15, F17-F20"（范围写法）
+// prompt 只能"请模型配合"，这里是"模型不配合也不会脏"的兜底。落库前必须过这个函数。
+const RANGE_LIMIT = 300   // 单个范围最多展开多少个，防 "1-99999" 把库撑爆
+
+// 把 "F1-F8" / "T01-T17" / "101-114" 展开成数组；不是范围则返回 null。
+// 保留零填充宽度（T01 而非 T1）。前缀必须两端一致，否则不认。
+function expandRange(token) {
+  const m = String(token).match(/^([A-Za-z]*)(\d+)\s*[-~–—]\s*([A-Za-z]*)(\d+)$/)
+  if (!m) return null
+  const [, p1, n1, p2, n2] = m
+  if (p2 && p1.toUpperCase() !== p2.toUpperCase()) return null   // A1-B5 这种跨前缀不猜
+  const start = Number(n1), end = Number(n2)
+  if (!(end > start) || end - start > RANGE_LIMIT) return null
+  const width = n1.length      // "01" → 补零到 2 位
+  const out = []
+  for (let i = start; i <= end; i++) out.push(p1.toUpperCase() + String(i).padStart(width, '0'))
+  return out
+}
+
+// 一个 section 字段 → 多个区代码。单个区照常返回单元素数组（向后兼容）。
+export function splitSections(raw) {
+  let s = String(raw ?? '').trim()
+  if (!s) return []
+  s = s.replace(/[（(][^）)]*[）)]/g, ' ')   // 去掉 "(marked with pink lines)" 这类说明
+  // 显式分隔符切分；空白也当分隔符（区代码里本来就不该有空格）
+  const parts = s.split(/[,，、/;；|+&\s]+/).map((x) => x.trim()).filter(Boolean)
+  const out = []
+  for (const part of parts) {
+    const expanded = expandRange(part)
+    if (expanded) { out.push(...expanded); continue }
+    const one = normalizeSection(part)
+    if (one) out.push(one)
+  }
+  return [...new Set(out)]   // 去重，保持出现顺序
+}
+
+// 由分区代码粗略推断区域类别（可空，仅用于展示/粗筛）。此规则贴合 IMPACT ARENA 命名。
+export function inferSectionType(section) {
+  const s = String(section ?? '').trim().toUpperCase()
+  if (s === '') return null
+  if (/^(FF|HH|FOH)$/.test(s)) return '内场'
+  if (/^[ABC]\d+$/.test(s)) return '内场'          // A1-A4 / B1-B3 / C1-C3
+  if (/^S[A-Z]$/.test(s)) return '看台'            // SB..SN / SG-SI
+  if (/^[A-Z]$/.test(s)) return '三层'             // 外圈单字母 C..S
+  if (/内场/.test(s)) return '内场'
+  if (/看台|楼[上座]/.test(s)) return '看台'
+  if (/山顶|顶层/.test(s)) return '山顶'
+  return null
+}
+
+// 排名次估计：数字→自身；单字母 A→1…Z→26；双字母 base-26（AA→27, AH→34…）；
+// 中文"前N排/第N排"→取代表名次。给不出→null（仍保留原始 row_label 展示）。
+// 说明：字母排的真实靠前程度依赖场馆排号规则，这里是**尽力估计**，可能不精确。
+export function rowToRank(raw) {
+  if (raw == null) return null
+  const s = String(raw).trim().toUpperCase()
+  if (s === '') return null
+  if (/^\d+$/.test(s)) return Number(s)
+  if (/排/.test(s)) {
+    const rr = parseRowRange(s)
+    return rr.row_from ?? null
+  }
+  if (/^[A-Z]$/.test(s)) return s.charCodeAt(0) - 64
+  if (/^[A-Z]{2}$/.test(s)) return (s.charCodeAt(0) - 64) * 26 + (s.charCodeAt(1) - 64)
+  return null
+}
+
+// 中文排范围：前5排→{1,5}；1-5排→{1,5}；第3排/3排→{3,3}。（通用中文表用）
+export function parseRowRange(raw) {
+  const s = String(raw ?? '').trim()
+  if (s === '') return { row_from: null, row_to: null }
+  const range = s.match(/(\d+)\s*[-~至到]\s*(\d+)/)
+  if (range) {
+    const a = Number(range[1]); const b = Number(range[2])
+    return { row_from: Math.min(a, b), row_to: Math.max(a, b) }
+  }
+  const front = s.match(/前\s*([零一二两三四五六七八九十\d]+)\s*排/) ||
+                s.match(/([零一二两三四五六七八九十\d]+)\s*排\s*(?:以内|以前|之内)/)
+  if (front) {
+    const n = toNumber(front[1])
+    return n == null ? { row_from: null, row_to: null } : { row_from: 1, row_to: n }
+  }
+  const single = s.match(/第?\s*([零一二两三四五六七八九十\d]+)\s*排/)
+  if (single) {
+    const n = toNumber(single[1])
+    return n == null ? { row_from: null, row_to: null } : { row_from: n, row_to: n }
+  }
+  return { row_from: null, row_to: null }
+}
+
+// 日期归一：8月21日 / 8/21 / 2026-08-21 → "8.21"
+export function normalizeDate(raw) {
+  if (raw == null) return null
+  const s = String(raw).trim()
+  if (s === '') return null
+  let m = s.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/)
+  if (m) return `${Number(m[1])}.${Number(m[2])}`
+  m = s.match(/\d{4}[.\-/](\d{1,2})[.\-/](\d{1,2})/)   // 完整年月日先匹配，避免误取
+  if (m) return `${Number(m[1])}.${Number(m[2])}`
+  m = s.match(/(\d{1,2})[.\-/](\d{1,2})/)
+  if (m) return `${Number(m[1])}.${Number(m[2])}`
+  return s
+}
+
+// 跨表聚合的位置键：同 演出日期+分区+排 视为同一个"位置"（不含卖家/价格/时间）。
+// 用于「关注」与聚合追踪。前后端必须用同一套归一，故放这里统一导出。
+export function positionKey(l) {
+  const norm = (v) => String(v ?? '').trim().toUpperCase().replace(/\s+/g, '')
+  return [norm(l.show_date), norm(l.section), norm(l.row_label)].join('|')
+}
+
+// 价格：¥4200 / 4200元 / 4.2k / 4,200 → 数字。"sold/已出/已售" → null（状态另判）。
+export function parsePrice(raw) {
+  if (raw == null) return null
+  if (typeof raw === 'number') return raw
+  let s = String(raw).trim().replace(/[,，\s]/g, '')
+  if (/sold|已出|已售|售罄/i.test(s)) return null
+  const k = s.match(/^[¥￥$]?([\d.]+)\s*[kK千]$/)
+  if (k) return Math.round(Number(k[1]) * 1000)
+  const m = s.match(/([\d.]+)/)
+  return m ? Number(m[1]) : null
+}
+
+function isSold(raw) {
+  return /sold|已出|已售|售罄|下架/i.test(String(raw ?? ''))
+}
+
+// 把一条原始/半结构化 listing 归一化为标准字段（不改动溯源字段）。
+export function normalizeListing(raw) {
+  const rowLabel = (raw.row_label ?? raw.row ?? raw.row_range ?? '') || null
+  const section = normalizeSection(raw.section)
+  const priceRaw = raw.price ?? raw.售价 ?? raw.金额
+  const sold = raw.status === 'sold' || raw.sold === true || isSold(priceRaw) || isSold(raw.status)
+  return {
+    seller_label: raw.seller_label ?? raw.seller ?? null,
+    show_date: normalizeDate(raw.show_date ?? raw.date),
+    section_type: raw.section_type ? String(raw.section_type) : inferSectionType(section),
+    section,
+    row_label: rowLabel ? String(rowLabel).trim() : null,
+    row_rank: rowToRank(rowLabel),
+    seat_no: raw.seat_no ?? null,
+    quantity: raw.quantity != null ? toNumber(raw.quantity) : null,
+    price: parsePrice(priceRaw),
+    face_price: parsePrice(raw.face_price ?? raw.票面 ?? raw.票价),
+    currency: 'CNY',
+    status: sold ? 'sold' : 'available',
+    note: raw.note ?? raw.备注 ?? raw.描述 ?? null,
+    source_excerpt: raw.source_excerpt ?? null,
+    source_bbox: raw.source_bbox ? (typeof raw.source_bbox === 'string' ? raw.source_bbox : JSON.stringify(raw.source_bbox)) : null,
+    source_locator: raw.source_locator ?? null,
+  }
+}

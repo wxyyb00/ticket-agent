@@ -1,0 +1,19 @@
+node_modules/
+dist/
+.env
+.env.local
+
+# 运行时数据：数据库、备份、上传原图、删除转储——全是个人真实数据，永不入库
+data/
+
+# 个人素材（微信截图等）
+ticket_data/
+
+# 本地 agent 工作流文件（个人开发日志，含真实卖家名，不随仓库分发）
+progress.md
+session-handoff.md
+feature_list.json
+.claude/
+
+*.log
+.DS_Store

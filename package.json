@@ -1,0 +1,38 @@
+{
+  "name": "ticket-agent",
+  "private": true,
+  "license": "MIT",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "演唱会黄牛票比价 agent：扔一堆截图/文本，按分层偏好+预算找出性价比最高的座位，并追踪价格波动。每个结论可溯源到原图/原文。",
+  "scripts": {
+    "dev": "concurrently -k -n server,vite -c green,cyan \"npm:server\" \"npm:client\"",
+    "server": "node server/index.mjs",
+    "client": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "NODE_ENV=production node server/index.mjs",
+    "serve": "npm run build && npm start",
+    "demo": "node scripts/seed-demo.mjs",
+    "demo:clean": "node scripts/seed-demo.mjs --clean"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^2.2.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "recharts": "^2.15.0"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/react": "^16.3.2",
+    "@vitejs/plugin-react": "^5.2.0",
+    "concurrently": "^9.1.2",
+    "dotenv": "^16.4.7",
+    "jsdom": "^29.1.1",
+    "vite": "^6.0.0",
+    "vitest": "^3.2.7"
+  }
+}

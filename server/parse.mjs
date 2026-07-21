@@ -1,0 +1,178 @@
+// 解析器：把一张截图或一段文本，交给 Qwen-VL 抽成结构化挂单数组。
+// **溯源是硬要求**：每一行都必须带回它依据的逐字原文 source_excerpt，
+// 图片再尽量给一个 bbox 近似框；文本给行号/字符区间。
+import { chat, config } from './llm.mjs'
+
+const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会给你一张报价截图或一段文本。
+这类表格常见列：序号、日期、区域(分区代码如 A2/B2/SM/R)、排数(或"行"，常是字母如 AH/BG/B)、
+座位号(可能被打码如 1X/X)、张数、票面(或票价，票面原价)、备注(贴台/皇帝位/连坐/反贴/第一排等)、
+售价(或金额/价格)。**售价一律是人民币 CNY**；票面是当地币种(如泰铢)。
+请把**每一个真实座位报价行**抽取成结构化数据。严格只输出 JSON，不要解释、不要 markdown 代码块。
+
+输出格式：
+{
+  "doc_type": "这张图/这段文本到底是什么。只能填以下之一：ticket_table（黄牛/代理的座位报价表）| poster（官方购票海报/票档图，画的是座位图和票价，不是逐座位报价）| other（跟演唱会票务无关，如聊天记录、风景照、菜单、表情包等）",
+  "artist_hint": "图上若出现艺人/团体/巡演名（标题、水印、群名里），原样返回，如 'TXT'、'PLAVE'；看不出填 null。**不要猜**，只回你真的在图上看到的",
+  "seller_label": "表格标题/群名/昵称，如 'PPW曼谷'，没有则 null",
+  "header_color": "表头/标题栏的主色，如 '粉色'、'蓝色'、'橙色'（同名不同色是不同的表，帮用户区分），看不出填 null",
+  "quote_date": "若图上（角落/标题/水印）写了这批报价的日期，原样返回如 '8.15' 或 '2026.8.15'；没有则 null。注意这是**报价日期**，不是演出日期(show_date)",
+  "listings": [
+    {
+      "show_date": "该行日期，原样如 '8.21' 或 '8月21日'，没有则 null",
+      "section": "区域/分区代码，如 'A2'、'SM'、'R'，没有则 null",
+      "row": "排/行的原始写法，如 'AH'、'B'、'前5排'，没有则 null",
+      "seat_no": "座位号原样（含打码），如 '1X'，没有则 null",
+      "quantity": "张数/连坐数，纯数字，如 2；没有则 null",
+      "face_price": "票面/票价原价数字，如 7900；没有则 null",
+      "price": "售价/金额/价格数字（人民币），如 12500；'sold'/'已出' 则填 null",
+      "status": "available（在售）| sold（已售/已出/售罄）",
+      "note": "备注原文，如 '贴台'、'第一排皇帝位'、'连坐'，没有则 null",
+      "source_excerpt": "【必填】你据此判断这一行的**逐字原文**（把该行关键字段连起来），如 '8.21 A2 AH 1X 18000'。必须能在原图/原文中找到。",
+      "source_bbox": "仅图片：该行的近似位置 [x,y,width,height]（相对图片宽高的 0~1 比例）。给不出填 null"
+    }
+  ]
+}
+
+规则：
+- **只抽真实数据行**。跳过标题行、表头行、以及"日期分界线/8月22日"这类分隔行、底部说明("售出不退换"等)。
+- 一行一条，逐行抽全，不遗漏、不编造。
+- source_excerpt 必须是原文真实存在的片段，供用户溯源核对，绝不能杜撰。
+- 数字只保留数值，去掉货币符号/逗号。
+- **doc_type 不是 ticket_table 时，listings 必须返回空数组 []**，不要硬凑。判断错了让用户传错图入库，
+  比少抽几行严重得多。`
+
+// 从模型回复里稳健地取出 JSON（容忍偶发的 markdown 包裹）。
+function extractJson(text) {
+  if (!text) return null
+  let t = text.trim()
+  const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/)
+  if (fence) t = fence[1].trim()
+  const start = t.indexOf('{')
+  const end = t.lastIndexOf('}')
+  if (start === -1 || end === -1) return null
+  try { return JSON.parse(t.slice(start, end + 1)) } catch { return null }
+}
+
+// input: { imageDataUrl?, text?, eventContext? }
+// 返回 { seller_label, listings: [...] }（listings 为模型原始抽取，未归一化）
+export async function parseListings({ imageDataUrl, text, eventContext = '' }) {
+  const model = config.PARSE_MODEL
+  const hint = eventContext ? `\n（本场演唱会背景：${eventContext}）` : ''
+
+  const userContent = []
+  if (imageDataUrl) {
+    userContent.push({ type: 'text', text: `请解析这张票务座位报价截图。${hint}` })
+    userContent.push({ type: 'image_url', image_url: { url: imageDataUrl } })
+  } else {
+    userContent.push({ type: 'text', text: `请解析下面这段票务报价文本：${hint}\n\n${text}` })
+  }
+
+  const resp = await chat({
+    model,
+    messages: [
+      { role: 'system', content: SYSTEM },
+      { role: 'user', content: userContent },
+    ],
+  })
+
+  const content = resp?.choices?.[0]?.message?.content ?? ''
+  const parsed = extractJson(content)
+  if (!parsed || !Array.isArray(parsed.listings)) {
+    const err = new Error('模型未返回可解析的 JSON')
+    err.raw = content
+    throw err
+  }
+  return {
+    seller_label: parsed.seller_label ?? null,
+    header_color: parsed.header_color ?? null,
+    quote_date: parsed.quote_date ?? null,
+    listings: parsed.listings,
+  }
+}
+
+const POSTER_SYSTEM = `你是演唱会**官方购票海报/票档图**的解析器。海报常见结构是「**色块座位图 + 颜色价格图例(PRICING)**」：
+座位图上每个分区(如 A2/SM/1区)是一个**彩色区块**；右侧/一侧有个图例，把**每种颜色**对应到一个**原价(票面价)**。
+你要得出「某区 = 某价」，必须走两步：先把图例的**颜色→价格**抄下来，再看每个区块是什么颜色、去图例里查到它的价。
+
+**可能给你多张图**：有时座位图和价格图例分在不同图上（如图1只有座位、图2只有价格表）。请**综合所有图**关联，别只看一张。
+
+请严格只输出 JSON，不要解释、不要 markdown 代码块。
+
+输出格式：
+{
+  "doc_type": "这张/这几张图到底是什么。只能填以下之一：poster（官方购票海报/票档图，画的是座位图和票价）| ticket_table（黄牛/代理的逐座位报价表，一行一个座位带售价）| other（跟演唱会票务无关，如聊天记录、风景照、自拍、菜单、表情包等）",
+  "event_info": {
+    "artist": "海报上的艺人/团体名，如 'POND PHUWIN'；读不到则 null",
+    "tour_name": "巡演/演唱会名，如 'SPACE SOUL-ODYSSEY'；没有则 null",
+    "city": "城市，如 '曼谷'/'Bangkok'；没有则 null",
+    "venue": "场馆，如 'IMPACT ARENA'；没有则 null",
+    "show_dates": "演出日期，逗号分隔如 '8.21,8.22,8.23'；没有则 null",
+    "face_currency": "票面价的币种代码，如 'THB'/'KRW'/'CNY'（看图例价格旁的货币单位）；看不出则 null"
+  },
+  "legend": [
+    { "color": "颜色名，如 '青色/teal'、'橙色'、'蓝色'", "face_price": "该颜色对应原价数字，如 7900" }
+  ],
+  "price_tiers": [
+    {
+      "tier_name": "票种/档位名，如 'VIP'、'MG'、'内场'、'看台A'；海报上标了就填，没有则 null",
+      "section_type": "内场 | 看台 | 山顶 | 其他（按原文/位置判断，看不出填 其他）",
+      "section": "该档覆盖的区代码。单个如 'A2'；多个可紧凑写成 'F2,F7' 或同前缀范围 'F1-F8'（后端会自动展开）；没有则 null",
+      "color": "该区块在座位图上呈现的颜色名（与 legend 里的写法一致）；无颜色图例的海报填 null",
+      "face_price": "由 color 在 legend 中查到的原价数字；若价格直接写在区旁则直接读，没有则 null",
+      "source_excerpt": "【必填】你据此判断的**逐字原文/依据**，如 'VIP 青色 7900 THB' 或 'A2 青色'。必须能在图中找到，不能杜撰。"
+    }
+  ]
+}
+
+规则：
+- **先判 doc_type**。**不是 poster 时（无关图片、或黄牛报价表），price_tiers 必须返回 []**，
+  legend 也返回 []，不要硬凑。判断错了让用户把脏数据当成原价基准，比少读几个区严重得多。
+- **先填 legend**：把价格图例每个色卡逐条抄成「颜色名 + 价格」，这步是纯 OCR，最可靠，作为后续查价基准。
+- **再填 price_tiers**：座位图上**每一个可见分区都要出一条，不遗漏**；先判断它的颜色(color)，再由 legend 查出 face_price。
+- **一个票种/档位出一条**，该档覆盖的所有区写在 section 里，**可以用逗号或范围紧凑表达**：
+  如 {"tier_name":"M&G","section":"F2,F7"} 或 {"tier_name":"VIP","section":"F1-F8,F10-F15"}。
+  后端会自动把它展开成一区一条，**你不需要逐个枚举**（枚举上百个区会让输出爆炸）。
+  范围写法必须是**同前缀**的（F1-F8 ✅、A1-B5 ❌ 这种跨前缀请改成逐个列出）。
+- **一个区若有多个价位**（如同一区前排贵后排便宜）：按价位**拆成多条**（section 相同，价/颜色/tier_name 不同）。
+- **同一价格可能是不同票种**（颜色不同，如 VIP 深蓝 / MG 黑 同价）：**分别成条、不要合并**；用 tier_name + color 区分。
+- 颜色相近易混（如青/绿/薄荷绿、蓝/浅蓝），拿不准就给**最接近**的猜测，并在 source_excerpt 里注明，方便用户核对改正。
+- 若海报**没有颜色图例**、价格直接写在分区旁：legend 填 []，每条 color 填 null，face_price 直接读区旁价格。
+- 只保留数字价格。source_excerpt 必须真实存在于图中文字/图例。`
+
+// 解析官方海报 → { legend, price_tiers }（未归一化，交前端确认）。
+// imageDataUrls: 一张或多张海报图（座位图/价格图可分散在多张），合并分析。
+export async function parsePoster({ imageDataUrls, imageDataUrl, eventContext = '', model } = {}) {
+  const urls = imageDataUrls?.length ? imageDataUrls : (imageDataUrl ? [imageDataUrl] : [])
+  if (!urls.length) throw new Error('parsePoster: 未提供海报图片')
+  const hint = eventContext ? `（本场演唱会背景：${eventContext}）` : ''
+  const many = urls.length > 1
+    ? `请综合以下 ${urls.length} 张图（同一场演出，座位分布与价格图例可能分散在不同图上）解析票档与各区原价。${hint}`
+    : `请解析这张官方购票海报的票档与原价。${hint}`
+
+  const content = [{ type: 'text', text: many }]
+  for (const url of urls) content.push({ type: 'image_url', image_url: { url } })
+
+  const resp = await chat({
+    model: model || config.POSTER_MODEL || config.PARSE_MODEL,
+    vl_high_resolution_images: true, // 减少降采样，保住图例小字与细微色差
+    messages: [
+      { role: 'system', content: POSTER_SYSTEM },
+      { role: 'user', content },
+    ],
+  })
+  const raw = resp?.choices?.[0]?.message?.content ?? ''
+  const parsed = extractJson(raw)
+  if (!parsed || !Array.isArray(parsed.price_tiers)) {
+    const err = new Error('模型未返回可解析的海报 JSON')
+    err.raw = raw
+    throw err
+  }
+  return {
+    doc_type: parsed.doc_type ?? null,   // 供 checkPosterSanity 判断传没传错图
+    event_info: parsed.event_info && typeof parsed.event_info === 'object' ? parsed.event_info : {},
+    legend: Array.isArray(parsed.legend) ? parsed.legend : [],
+    price_tiers: parsed.price_tiers,
+  }
+}
+
+export { extractJson }

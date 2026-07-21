@@ -1,6 +1,7 @@
 // 从海报读到的 event_info 计算「该补哪些空白基本信息列」（纯函数，可单测）。
 // 规则：只填 event **空白**的列，不覆盖用户已填；补上已知币种(THB/KRW)且汇率还是默认 1 时，顺带填默认汇率。
-export const FX_DEFAULT = { THB: 0.21, KRW: 0.0053, CNY: 1 }
+// 票面币种 → 人民币的近似汇率，仅作建场时的默认值（用户可在「票面→人民币汇率」框改）。
+export const FX_DEFAULT = { CNY: 1, THB: 0.21, KRW: 0.0053, HKD: 0.92, MOP: 0.89, JPY: 0.048, USD: 7.2, EUR: 7.8 }
 const FILLABLE = ['tour_name', 'city', 'venue', 'show_dates', 'face_currency']
 
 const isBlank = (v) => v == null || String(v).trim() === ''

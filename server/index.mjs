@@ -17,7 +17,7 @@ import { rankListings } from './lib/rank.mjs'
 import { attachFace } from './lib/markup.mjs'
 import { computeEventInfoFill } from './lib/eventinfo.mjs'
 import { dedupeSourcesByUpload, buildPositionTrack } from './lib/track.mjs'
-import { compareFaces } from './lib/facecheck.mjs'
+import { compareFaces, autoSeedFaces } from './lib/facecheck.mjs'
 import { checkUploadSanity, checkPosterSanity } from './lib/validate.mjs'
 
 // 这几类海报问题要拦下来问用户，且**期间不补全 events 基本信息**
@@ -285,6 +285,34 @@ app.post('/api/face-check/apply', (req, res) => {
   res.json({ updated, inserted })
 })
 
+// ── 待核对原价的核对/改/删（自动 seed 的 provisional 档，人工确认口） ──────
+// 一键把该 event 全部待核对档标为已核对（provisional 0）。
+app.post('/api/event-tiers/review', (req, res) => {
+  const eventId = Number(req.body?.event_id)
+  if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
+  const r = db.prepare('UPDATE event_tiers SET provisional=0 WHERE event_id=? AND provisional=1').run(eventId)
+  res.json({ confirmed: r.changes })
+})
+
+// 改一条档的原价 / 清待核对标记（逐个改价即视为核对）。
+app.patch('/api/event-tiers/:id', (req, res) => {
+  const id = Number(req.params.id)
+  const cur = db.prepare('SELECT * FROM event_tiers WHERE id=?').get(id)
+  if (!cur) return res.status(404).json({ error: 'not found' })
+  const price = req.body?.face_price != null ? parsePrice(req.body.face_price) : cur.face_price
+  // 改了价默认就当核对过；也允许显式传 provisional。
+  const prov = req.body?.provisional != null ? (req.body.provisional ? 1 : 0)
+    : (req.body?.face_price != null ? 0 : cur.provisional)
+  db.prepare('UPDATE event_tiers SET face_price=?, provisional=? WHERE id=?').run(price, prov, id)
+  res.json(db.prepare('SELECT * FROM event_tiers WHERE id=?').get(id))
+})
+
+// 删一条档（删掉误建的自动原价）。
+app.delete('/api/event-tiers/:id', (req, res) => {
+  db.prepare('DELETE FROM event_tiers WHERE id=?').run(Number(req.params.id))
+  res.json({ ok: true })
+})
+
 // 该 event 的官方海报图（source_type='poster'），供概览页展示座位图（/api/uploads 排除了 poster，故单开）。
 app.get('/api/event-posters', (req, res) => {
   const eventId = Number(req.query.event_id)
@@ -408,7 +436,27 @@ app.post('/api/listings/confirm', (req, res) => {
     )
     n++
   }
-  res.json({ inserted: n, upload_id })
+
+  // 自动建立原价基准(待核对)：报价截图通常自带原价且解析准，不必等海报。
+  // 只对 tiers 里**还没有**的区、且**≥2 条报价一致**的自动填，标 provisional=1，
+  // 概览页一眼确认即可。绝不覆盖已存在的档(海报确认/手动)；孤证走 face-check 存疑建议。
+  let seeded = 0
+  const withFace = db.prepare('SELECT section, face_price FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(event_id)
+  const curTiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(event_id)
+  const seeds = autoSeedFaces(withFace, curTiers)
+  if (seeds.length) {
+    const cur = db.prepare('SELECT face_currency FROM events WHERE id=?').get(event_id)?.face_currency || 'CNY'
+    const insTier = db.prepare(`INSERT INTO event_tiers
+      (event_id, tier_name, section_type, section, face_price, currency, source_excerpt, provisional)
+      VALUES (?,?,?,?,?,?,?,1)`)
+    for (const s of seeds) {
+      insTier.run(event_id, null, inferSectionType(s.section), s.section, s.face_price, cur,
+        `自动·来自报价截图(${s.votes} 条一致)`)
+      seeded++
+    }
+  }
+
+  res.json({ inserted: n, upload_id, seeded_tiers: seeded })
 })
 
 // ── 上传历史 / 纠错 ─────────────────────────────────

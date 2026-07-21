@@ -39,7 +39,8 @@ export default function UploadPage({ event, hasKey }) {
   const loadUploads = () => listUploads(event.id).then(setUploads).catch(() => setUploads([]))
   useEffect(() => { loadUploads() }, [event.id])
 
-  // 把一次解析结果入库，返回入库条数（日期 hint 逐张生效）；不设 notice / 不 loadUploads，交调用方。
+  // 把一次解析结果入库，返回 { inserted, seeded }（日期 hint 逐张生效）；不设 notice / 不 loadUploads，交调用方。
+  // seeded = 后端从这批报价截图自动建立的「待核对」原价档数（去概览页确认）。
   async function importParsed(r) {
     const eff = hintToISO(r.quote_date_hint) || quoteDate
     if (hintToISO(r.quote_date_hint)) setQuoteDate(eff)
@@ -48,7 +49,7 @@ export default function UploadPage({ event, hasKey }) {
       upload_id: r.upload_id, event_id: event.id, rows,
       seller_label: r.suggested_seller || r.seller_label || null, quote_date: eff,
     })
-    return res.inserted || 0
+    return { inserted: res.inserted || 0, seeded: res.seeded_tiers || 0 }
   }
 
   // 这几类问题（传错团/传错图/传成海报）不该悄悄入库，先拦下来问用户
@@ -63,7 +64,7 @@ export default function UploadPage({ event, hasKey }) {
     setErr(null); setNotice(null); setHeld([]); setBusy(true)
     setProgress({ done: 0, total: files.length })
     cancelRef.current = false
-    let ok = 0, inserted = 0, cancelledAt = null
+    let ok = 0, inserted = 0, seeded = 0, cancelledAt = null
     const fails = [], holds = []
     for (let i = 0; i < files.length; i++) {
       if (cancelRef.current) { cancelledAt = i; break }   // 上一张结束后用户点了取消
@@ -73,7 +74,7 @@ export default function UploadPage({ event, hasKey }) {
         const r = await parseImage(files[i], event.id, ctx, ctl.signal)
         const blockers = blockersOf(r)
         if (blockers.length) holds.push({ name: files[i].name, parsed: r, warnings: blockers })
-        else { inserted += await importParsed(r); ok++ }
+        else { const p = await importParsed(r); inserted += p.inserted; seeded += p.seeded; ok++ }
       } catch (e) {
         if (e?.code === ABORTED) { cancelledAt = i; break }   // 取消不算失败
         fails.push({ name: files[i].name, message: e.message })   // 保留失败原因，别静默吞掉
@@ -88,6 +89,7 @@ export default function UploadPage({ event, hasKey }) {
     if (cancelledAt != null) bits.push(`剩余 ${files.length - cancelledAt} 张未处理`)
     if (holds.length) bits.push(`${holds.length} 张有疑问，已暂缓入库（见下方）`)
     if (fails.length) bits.push(`${fails.length} 张失败：${fails.map((f) => `${f.name}（${f.message}）`).join('；')}`)
+    if (seeded) bits.push(`已自动建立 ${seeded} 个区的原价（待核对，去「概览」确认）`)
     setNotice(bits.join('；') + '。有误的话点下方缩略图纠错。')
   }
 
@@ -108,8 +110,8 @@ export default function UploadPage({ event, hasKey }) {
       if (blockers.length) {
         setHeld([{ name: '粘贴的文本', parsed: r, warnings: blockers }])
       } else {
-        const n = await importParsed(r)
-        setText(''); setNotice(`✓ 已入库 ${n} 条（报价日期 ${quoteDate}）。有误的话点下方缩略图纠错。`)
+        const p = await importParsed(r)
+        setText(''); setNotice(`✓ 已入库 ${p.inserted} 条（报价日期 ${quoteDate}）${p.seeded ? `；已自动建立 ${p.seeded} 个区的原价（待核对，去「概览」确认）` : ''}。有误的话点下方缩略图纠错。`)
       }
       await loadUploads()
     } catch (e) {
@@ -123,10 +125,10 @@ export default function UploadPage({ event, hasKey }) {
     const h = held[idx]
     setBusy(true)
     try {
-      const n = await importParsed(h.parsed)
+      const p = await importParsed(h.parsed)
       setHeld(held.filter((_, j) => j !== idx))
       await loadUploads()
-      setNotice(`✓ 已按你的确认入库 ${n} 条（${h.name}）。`)
+      setNotice(`✓ 已按你的确认入库 ${p.inserted} 条（${h.name}）${p.seeded ? `；已自动建立 ${p.seeded} 个区的原价（待核对）` : ''}。`)
     } catch (e) { setErr(e.message) } finally { setBusy(false) }
   }
 

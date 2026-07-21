@@ -67,3 +67,16 @@ export function compareFaces(listings, tiers) {
   out.sort((a, b) => (b.confident - a.confident) || String(a.section).localeCompare(String(b.section)))
   return out
 }
+
+/**
+ * autoSeedFaces(listings, tiers) → 可**自动建立**的原价基准(标「待核对」)。
+ * 只挑 tiers 里**还没有**的区(kind==='missing')且**≥2 条报价一致**(confident);
+ * 孤证仍留给 compareFaces 的「存疑」建议、不自动写。绝不覆盖已存在的档。
+ * 用在上传报价时(server/index.mjs /api/listings/confirm)。
+ * 返回 [{ section, face_price, votes }]。
+ */
+export function autoSeedFaces(listings, tiers) {
+  return compareFaces(listings, tiers)
+    .filter((s) => s.kind === 'missing' && s.confident)
+    .map((s) => ({ section: s.section, face_price: s.quote_face, votes: s.votes }))
+}

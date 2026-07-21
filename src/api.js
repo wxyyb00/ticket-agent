@@ -48,6 +48,12 @@ export const parsePoster = (files, eventId, eventContext = '') => {
 export const confirmTiers = (body) =>
   jsonFetch('/api/event-tiers/confirm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 export const getTiers = (eventId) => jsonFetch(`/api/event-tiers?event_id=${eventId}`)
+// 待核对原价（自动 seed 的 provisional 档）核对/改/删
+export const reviewTiers = (event_id) =>
+  jsonFetch('/api/event-tiers/review', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ event_id }) })
+export const patchTier = (id, body) =>
+  jsonFetch(`/api/event-tiers/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+export const deleteTier = (id) => jsonFetch(`/api/event-tiers/${id}`, { method: 'DELETE' })
 export const getEventPosters = (eventId) => jsonFetch(`/api/event-posters?event_id=${eventId}`)
 
 // 该 event 已有的表名列表（下拉选择用，挡脏表名）

@@ -24,7 +24,9 @@ export default function RankPage({ event }) {
   useEffect(() => {
     setResult(null)
     getTiers(event.id).then(setSections).catch(() => setSections([]))
-    getShowDates(event.id).then((ds) => { setDates(ds); setShowDate(ds[0] || '') }).catch(() => setDates([]))
+    // 默认「全部日期」：别默认选第一个日期——多日期的场里，第一个日期未必有你想选的区，
+    // 会出现「选了区却零结果」的假象（尤其老数据里同一天日期字符串还不统一时）。
+    getShowDates(event.id).then((ds) => { setDates(ds); setShowDate('') }).catch(() => setDates([]))
     getWatchlist(event.id).then((ks) => setWatched(new Set(ks))).catch(() => setWatched(new Set()))
     getEventPosters(event.id).then(setPosters).catch(() => setPosters([]))
   }, [event.id])

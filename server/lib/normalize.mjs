@@ -138,6 +138,8 @@ export function normalizeDate(raw) {
   if (s === '') return null
   let m = s.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日?/)
   if (m) return `${Number(m[1])}.${Number(m[2])}`
+  m = s.match(/^(\d{4})(\d{2})(\d{2})$/)              // 无分隔的 20260808 → 8.8（否则会被当成另一个日期，同一天裂成两个）
+  if (m) return `${Number(m[2])}.${Number(m[3])}`
   m = s.match(/\d{4}[.\-/](\d{1,2})[.\-/](\d{1,2})/)   // 完整年月日先匹配，避免误取
   if (m) return `${Number(m[1])}.${Number(m[2])}`
   m = s.match(/(\d{1,2})[.\-/](\d{1,2})/)

@@ -130,14 +130,16 @@ describe('UploadPage 解析中的取消按钮', () => {
     expect(note).not.toContain('已取消')
   })
 
-  it('切换演唱会（卸载本组件）时中断正在解析的请求 —— 不把「解析中」带到别的场', async () => {
-    let captured
-    parseImage.mockImplementationOnce((f, id, ctx, signal) => { captured = signal; return pending().p })
+  it('解析中切换演唱会（卸载本组件）→ 那张继续解析并入库，不被 abort 丢掉', async () => {
+    // App 按 event.id key，切场=卸载旧实例（新场因此不残留「解析中」）。但**不能**因卸载就
+    // abort 在飞的请求，否则用户传的图既不出结果也不报错。回归点：卸载后解析仍完成、仍入库。
+    const a = pending()
+    parseImage.mockReturnValueOnce(a.p)
     const u = await renderPage()
     await act(async () => { pickFiles('1.jpg') })
-    expect(captured.aborted).toBe(false)
-    await act(async () => { u.unmount() })          // App 按 event.id key，切场=卸载旧实例
-    expect(captured.aborted).toBe(true)             // ← 回归点：切走时真的中断了，不残留 busy
+    await act(async () => { u.unmount() })            // 切到别的演唱会
+    await act(async () => { a.res(okParsed(1)) })      // 后台解析完成
+    expect(confirmListings).toHaveBeenCalledTimes(1)   // ← 仍入库到原来那场，没丢
   })
 
   it('点取消不会误触发 dropzone 的选文件（事件不冒泡）', async () => {

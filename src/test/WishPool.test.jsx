@@ -3,13 +3,14 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { useState } from 'react'
 import { render, screen, fireEvent, cleanup, within } from '@testing-library/react'
 import WishPool from '../components/WishPool.jsx'
+import { groupTiers } from '../components/RankPage.jsx'
 
 // WishPool 是受控组件：用个小壳子托住 state，才能测「改完之后长什么样」
-function Harness({ initial = [], options = ['A1', 'A2', 'B1', 'SM'] }) {
+function Harness({ initial = [], options = ['A1', 'A2', 'B1', 'SM'], groups = [] }) {
   const [value, setValue] = useState(initial)
   return (
     <>
-      <WishPool value={value} onChange={setValue} options={options} />
+      <WishPool value={value} onChange={setValue} options={options} groups={groups} />
       {/* 把当前顺序暴露出来，断言优先级用 */}
       <div data-testid="order">{value.map((w) => w.section).join(',')}</div>
       <div data-testid="rowmax">{value.map((w) => `${w.section}:${w.row_max || '-'}`).join(',')}</div>
@@ -116,6 +117,64 @@ describe('WishPool 许愿池：顺序即优先级', () => {
     layoutChips()
     fireEvent.pointerMove(document.querySelector('.wish-pool'), { clientX: 150, clientY: 20 })
     expect(order()).toBe('A1,A2')
+  })
+})
+
+describe('WishPool 许愿池：一键加整档', () => {
+  const GROUPS = [
+    { name: '内场', price: 7900, sections: ['A1', 'A2', 'SM'] },
+    { name: '看台', price: 5500, sections: ['B1'] },
+  ]
+  // 有 groups 时会多出一个下拉；第 2 个 combobox = 加整档
+  const groupSelect = () => screen.getAllByRole('combobox')[1]
+
+  it('选一个档 → 该档所有区一次性进池（按组内顺序）', () => {
+    render(<Harness groups={GROUPS} />)
+    fireEvent.change(groupSelect(), { target: { value: '0' } })   // 内场 7900
+    expect(order()).toBe('A1,A2,SM')
+    expect(chips()).toHaveLength(3)
+  })
+
+  it('已加过的区不重复，只补没加的', () => {
+    render(<Harness initial={[{ section: 'A2', row_max: '' }]} groups={GROUPS} />)
+    fireEvent.change(groupSelect(), { target: { value: '0' } })
+    expect(order()).toBe('A2,A1,SM')   // A2 已在，只补 A1/SM
+  })
+
+  it('没有 groups 就不渲染这个下拉（只剩选单个区的那个）', () => {
+    render(<Harness />)
+    expect(screen.getAllByRole('combobox')).toHaveLength(1)
+  })
+})
+
+describe('groupTiers 按票种/原价归组', () => {
+  it('同票种同价归一组，含该档所有区；按原价从高到低排', () => {
+    const gs = groupTiers([
+      { section: 'A1', tier_name: '内场', face_price: 7900 },
+      { section: 'A2', tier_name: '内场', face_price: 7900 },
+      { section: 'B1', tier_name: '看台', face_price: 5500 },
+    ])
+    expect(gs.map((g) => g.price)).toEqual([7900, 5500])       // 贵的排前
+    expect(gs[0]).toMatchObject({ name: '内场', sections: ['A1', 'A2'] })
+    expect(gs[1]).toMatchObject({ name: '看台', sections: ['B1'] })
+  })
+
+  it('同价不同票种分成两组（VIP / MG 不合并）', () => {
+    const gs = groupTiers([
+      { section: 'F1', tier_name: 'VIP', face_price: 198000 },
+      { section: 'F2', tier_name: 'MG', face_price: 198000 },
+    ])
+    expect(gs).toHaveLength(2)
+    expect(gs.map((g) => g.name).sort()).toEqual(['MG', 'VIP'])
+  })
+
+  it('没票种名退回 section_type；没区的行跳过', () => {
+    const gs = groupTiers([
+      { section: 'S1', section_type: '看台', face_price: 3000 },
+      { section: null, tier_name: '内场', face_price: 7900 },
+    ])
+    expect(gs).toHaveLength(1)
+    expect(gs[0]).toMatchObject({ name: '看台', sections: ['S1'] })
   })
 })
 

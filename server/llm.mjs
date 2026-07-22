@@ -11,6 +11,7 @@ const {
   LLM_MODEL = 'bailian/qwen-vl-max',
   PARSE_MODEL = 'bailian/qwen-vl-max',
   POSTER_MODEL = '',   // 海报解析模型；空则回落 PARSE_MODEL。海报判色难，可单独换更强的视觉模型试
+  PARSE_MAX_TOKENS = '',  // 解析输出上限；大表(几十行)不设会被上游默认值截断 → JSON 断在数组中途
 } = process.env
 
 const PROVIDERS = {
@@ -25,7 +26,14 @@ export function resolveUpstream(model) {
   return { ...hit, model: m.slice(i + 1), isDefault: false }
 }
 
-export const config = { LLM_MODEL, PARSE_MODEL, POSTER_MODEL: POSTER_MODEL || PARSE_MODEL, hasKey: Boolean(BAILIAN_API_KEY || LLM_API_KEY) }
+export const config = {
+  LLM_MODEL, PARSE_MODEL, POSTER_MODEL: POSTER_MODEL || PARSE_MODEL,
+  // ⚠️ 实测 qwen-vl-max / qwen3-vl-plus 输出**硬上限约 2048 token**(≈19 行密表)，
+  // 设更大会被上游 clamp、不生效。所以这个值只防「上游默认更低」的边界，救不了 30+ 行的大表——
+  // 那种要靠拆图(见 salvageJson 的 partial 兜底 + 前端「可能没读全」提示)。
+  PARSE_MAX_TOKENS: Number(PARSE_MAX_TOKENS) || 4000,
+  hasKey: Boolean(BAILIAN_API_KEY || LLM_API_KEY),
+}
 
 // 非流式 chat completion。返回上游解析后的 JSON；失败抛错。
 export async function chat({ model, messages, temperature = 0, response_format, ...rest }) {

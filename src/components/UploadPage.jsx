@@ -54,6 +54,8 @@ export default function UploadPage({ event, hasKey }) {
   // 这几类问题（传错团/传错图/传成海报）不该悄悄入库，先拦下来问用户
   const BLOCKING = new Set(['not_ticket', 'is_poster', 'artist_mismatch'])
   const blockersOf = (r) => (r.warnings || []).filter((w) => BLOCKING.has(w.code))
+  // partial=大表被截断只救回部分行(非阻塞)：照常入库，但要提示用户这张可能不全、建议重传。
+  const isPartial = (r) => (r.warnings || []).some((w) => w.code === 'partial')
 
   // 一次多张：顺序逐张解析+入库，显示 n/n；单张失败不中断、计入 fail。
   // 有可疑警告的不自动入库，攒进 held 让用户逐张定夺。
@@ -63,7 +65,7 @@ export default function UploadPage({ event, hasKey }) {
     setErr(null); setNotice(null); setHeld([]); setBusy(true)
     setProgress({ done: 0, total: files.length })
     cancelRef.current = false
-    let ok = 0, inserted = 0, cancelledAt = null
+    let ok = 0, inserted = 0, partials = 0, cancelledAt = null
     const fails = [], holds = []
     for (let i = 0; i < files.length; i++) {
       if (cancelRef.current) { cancelledAt = i; break }   // 上一张结束后用户点了取消
@@ -73,7 +75,7 @@ export default function UploadPage({ event, hasKey }) {
         const r = await parseImage(files[i], event.id, ctx, ctl.signal)
         const blockers = blockersOf(r)
         if (blockers.length) holds.push({ name: files[i].name, parsed: r, warnings: blockers })
-        else { inserted += await importParsed(r); ok++ }
+        else { inserted += await importParsed(r); ok++; if (isPartial(r)) partials++ }
       } catch (e) {
         if (e?.code === ABORTED) { cancelledAt = i; break }   // 取消不算失败
         fails.push({ name: files[i].name, message: e.message })   // 保留失败原因，别静默吞掉
@@ -87,6 +89,7 @@ export default function UploadPage({ event, hasKey }) {
     const bits = [`${cancelledAt != null ? '已取消。' : ''}✓ 解析入库 ${ok} 张表 / 共 ${inserted} 条（报价日期 ${quoteDate}）`]
     if (cancelledAt != null) bits.push(`剩余 ${files.length - cancelledAt} 张未处理`)
     if (holds.length) bits.push(`${holds.length} 张有疑问，已暂缓入库（见下方）`)
+    if (partials) bits.push(`⚠️ 其中 ${partials} 张内容太长被截断、可能没读全，建议重传这几张核对`)
     if (fails.length) bits.push(`${fails.length} 张失败：${fails.map((f) => `${f.name}（${f.message}）`).join('；')}`)
     setNotice(bits.join('；') + '。有误的话点下方缩略图纠错。')
   }
@@ -109,7 +112,10 @@ export default function UploadPage({ event, hasKey }) {
         setHeld([{ name: '粘贴的文本', parsed: r, warnings: blockers }])
       } else {
         const n = await importParsed(r)
-        setText(''); setNotice(`✓ 已入库 ${n} 条（报价日期 ${quoteDate}）。有误的话点下方缩略图纠错。`)
+        setText('')
+        setNotice(`✓ 已入库 ${n} 条（报价日期 ${quoteDate}）。`
+          + (isPartial(r) ? '⚠️ 内容太长被截断、可能没读全，建议重传核对。' : '')
+          + '有误的话点下方缩略图纠错。')
       }
       await loadUploads()
     } catch (e) {

@@ -171,6 +171,11 @@ app.post('/api/parse-poster', upload.array('image'), async (req, res) => {
     // 兜底：传错团/传错图/读不出价 → 只警告不拦截，交前端问用户
     const ev = db.prepare('SELECT * FROM events WHERE id=?').get(eventId)
     const sanity = checkPosterSanity(parsed, ev)
+    // 海报截断救回部分档:非阻塞提示(不进 POSTER_BLOCKING)→ 不影响补全判断,只提醒可能不全。
+    if (parsed.partial) sanity.warnings.push({
+      code: 'partial',
+      message: '这张海报可能没读全（内容太长被截断，已保留能读到的部分），建议重传核对。',
+    })
     const blocked = sanity.warnings.some((w) => POSTER_BLOCKING.has(w.code))
 
     // ⚠️ 有可疑警告时**绝不补全基本信息**：传错团的海报会把别的演出的场馆/日期
@@ -345,6 +350,11 @@ app.post('/api/parse', upload.single('image'), async (req, res) => {
     // 兜底：传错团/传错图/一行没读出来 → 只警告不拦截，交用户定夺
     const ev = db.prepare('SELECT * FROM events WHERE id=?').get(eventId)
     const sanity = checkUploadSanity(parsed, ev)
+    // 截断救回的部分结果:非阻塞警告(不在前端 BLOCKING 里)→ 照常进确认页,只提示可能不全。
+    if (parsed.partial) sanity.warnings.push({
+      code: 'partial',
+      message: '这张表可能没读全（内容太长被截断，已保留能读到的部分），建议重传这张核对。',
+    })
     res.json({
       upload_id: uploadRow.id,
       source_type: uploadRow.source_type,

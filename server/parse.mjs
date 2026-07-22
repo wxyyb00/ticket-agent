@@ -3,6 +3,9 @@
 // 图片再尽量给一个 bbox 近似框；文本给行号/字符区间。
 import { chat, config } from './llm.mjs'
 
+// qwen-vl 是否支持 response_format=json_object 未知；首次因它报错就关掉，避免每张图都白试一次。
+let jsonModeSupported = true
+
 const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会给你一张报价截图或一段文本。
 这类表格常见列：序号、日期、区域(分区代码如 A2/B2/SM/R)、排数(或"行"，常是字母如 AH/BG/B)、
 座位号(可能被打码如 1X/X)、张数、票面(或票价，票面原价)、备注(贴台/皇帝位/连坐/反贴/第一排等)、
@@ -41,17 +44,64 @@ const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会
 - **doc_type 不是 ticket_table 时，listings 必须返回空数组 []**，不要硬凑。判断错了让用户传错图入库，
   比少抽几行严重得多。`
 
-// 从模型回复里稳健地取出 JSON（容忍偶发的 markdown 包裹）。
-function extractJson(text) {
-  if (!text) return null
+// 从**截断**的对象串里救回 listings/price_tiers 数组中「已完整闭合」的元素。
+// objStr 从首个 '{' 开始。只保留到最后一个完整对象，丢掉尾部半截的那条，再补 ']}' 闭合。
+// 两个 prompt 里目标数组都是**最后一个**顶层字段，所以补 ']}' 即可关掉数组和整个对象。
+// 一条完整元素都没有 → 返回 null（交由上层重试），不返回空数组假装成功。
+function salvageArray(objStr) {
+  const key = /"listings"\s*:/.test(objStr) ? 'listings'
+    : /"price_tiers"\s*:/.test(objStr) ? 'price_tiers' : null
+  if (!key) return null
+  const arrStart = objStr.indexOf('[', objStr.indexOf(`"${key}"`))
+  if (arrStart === -1) return null
+
+  let depth = 0            // arrStart 的 '[' 记为深度 1
+  let inStr = false, esc = false
+  let lastGood = -1        // 数组内最后一个完整元素结束('}' 或元素间 ',' 前一位)的下标
+  for (let i = arrStart; i < objStr.length; i++) {
+    const c = objStr[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === '\\') esc = true
+      else if (c === '"') inStr = false
+      continue
+    }
+    if (c === '"') inStr = true
+    else if (c === '[' || c === '{') depth++
+    else if (c === ']' || c === '}') {
+      depth--
+      if (depth === 1 && c === '}') lastGood = i     // 一个元素对象刚闭合，数组仍开着
+      else if (depth === 0) { lastGood = i - 1; break } // 数组正常闭合（理论到不了这）
+    } else if (c === ',' && depth === 1) lastGood = i - 1  // 元素间逗号 → 前一元素完整
+  }
+  if (lastGood === -1) return null
+  const rebuilt = objStr.slice(0, lastGood + 1).replace(/,\s*$/, '') + ']}'
+  try { return JSON.parse(rebuilt) } catch { return null }
+}
+
+// 从模型回复里稳健地取出 JSON。返回 { value, partial }：
+//  value=解析出的对象(失败为 null)；partial=true 表示是从**截断**输出里救回的、可能不全。
+// 依次尝试：直解 → 去尾逗号再解 → 截断救援(只保留完整元素)。
+function salvageJson(text) {
+  if (!text) return { value: null, partial: false }
   let t = text.trim()
   const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/)
   if (fence) t = fence[1].trim()
   const start = t.indexOf('{')
+  if (start === -1) return { value: null, partial: false }
   const end = t.lastIndexOf('}')
-  if (start === -1 || end === -1) return null
-  try { return JSON.parse(t.slice(start, end + 1)) } catch { return null }
+  if (end > start) {
+    const slice = t.slice(start, end + 1)
+    try { return { value: JSON.parse(slice), partial: false } } catch { /* 往下 */ }
+    // 去掉尾逗号(`,]` / `,}`)再试
+    try { return { value: JSON.parse(slice.replace(/,(\s*[}\]])/g, '$1')), partial: false } } catch { /* 往下 */ }
+  }
+  const salvaged = salvageArray(t.slice(start))
+  return salvaged ? { value: salvaged, partial: true } : { value: null, partial: false }
 }
+
+// 兼容旧签名：返回对象或 null（现存 extractJson 单测依赖这个）。
+function extractJson(text) { return salvageJson(text).value }
 
 // input: { imageDataUrl?, text?, eventContext? }
 // 返回 { seller_label, listings: [...] }（listings 为模型原始抽取，未归一化）
@@ -67,26 +117,45 @@ export async function parseListings({ imageDataUrl, text, eventContext = '' }) {
     userContent.push({ type: 'text', text: `请解析下面这段票务报价文本：${hint}\n\n${text}` })
   }
 
-  const resp = await chat({
-    model,
-    messages: [
-      { role: 'system', content: SYSTEM },
-      { role: 'user', content: userContent },
-    ],
-  })
+  // 一次调用 → salvage。jsonMode 开时用 response_format 逼合法 JSON(qwen-vl 支持不确定)。
+  const callOnce = async (jsonMode) => {
+    const resp = await chat({
+      model,
+      max_tokens: config.PARSE_MAX_TOKENS,   // 治本:防大表 JSON 被截断
+      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+      messages: [
+        { role: 'system', content: SYSTEM },
+        { role: 'user', content: userContent },
+      ],
+    })
+    const content = resp?.choices?.[0]?.message?.content ?? ''
+    return { content, ...salvageJson(content) }
+  }
 
-  const content = resp?.choices?.[0]?.message?.content ?? ''
-  const parsed = extractJson(content)
-  if (!parsed || !Array.isArray(parsed.listings)) {
+  // 第一次尽量开 JSON 模式；若上游不支持 response_format 而报错 → 本会话起关掉，改走纯提示。
+  let r
+  try {
+    r = await callOnce(jsonModeSupported)
+  } catch (e) {
+    if (jsonModeSupported) jsonModeSupported = false  // 多半是 response_format 被拒
+    r = { content: '', value: null, partial: false }
+  }
+  // 只有**彻底没解析出**(连截断都救不回)才重试一次:关 JSON 模式再来。
+  // partial(救回了部分) 或合法空数组(doc_type=other/poster) 都不重试——那已是正确结果。
+  if (!r.value || !Array.isArray(r.value.listings)) {
+    r = await callOnce(false)
+  }
+  if (!r.value || !Array.isArray(r.value.listings)) {
     const err = new Error('模型未返回可解析的 JSON')
-    err.raw = content
+    err.raw = r.content
     throw err
   }
   return {
-    seller_label: parsed.seller_label ?? null,
-    header_color: parsed.header_color ?? null,
-    quote_date: parsed.quote_date ?? null,
-    listings: parsed.listings,
+    seller_label: r.value.seller_label ?? null,
+    header_color: r.value.header_color ?? null,
+    quote_date: r.value.quote_date ?? null,
+    listings: r.value.listings,
+    partial: r.partial,   // true=截断救回、可能不全 → index.mjs 转成非阻塞警告
   }
 }
 
@@ -161,7 +230,7 @@ export async function parsePoster({ imageDataUrls, imageDataUrl, eventContext = 
     ],
   })
   const raw = resp?.choices?.[0]?.message?.content ?? ''
-  const parsed = extractJson(raw)
+  const { value: parsed, partial } = salvageJson(raw)   // 海报截断也能救回已完整的档
   if (!parsed || !Array.isArray(parsed.price_tiers)) {
     const err = new Error('模型未返回可解析的海报 JSON')
     err.raw = raw
@@ -172,7 +241,8 @@ export async function parsePoster({ imageDataUrls, imageDataUrl, eventContext = 
     event_info: parsed.event_info && typeof parsed.event_info === 'object' ? parsed.event_info : {},
     legend: Array.isArray(parsed.legend) ? parsed.legend : [],
     price_tiers: parsed.price_tiers,
+    partial,
   }
 }
 
-export { extractJson }
+export { extractJson, salvageJson }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { extractJson } from '../parse.mjs'
+import { extractJson, salvageJson } from '../parse.mjs'
 
 describe('extractJson', () => {
   it('直出 JSON', () => {
@@ -27,5 +27,50 @@ describe('extractJson', () => {
     const out = extractJson(s)
     expect(out.legend).toHaveLength(2)
     expect(out.price_tiers[0]).toMatchObject({ section: 'A2', color: '青色', face_price: 7900 })
+  })
+})
+
+describe('salvageJson 大表截断救援', () => {
+  it('完整 JSON → partial:false，原样返回', () => {
+    const r = salvageJson('{"seller_label":"PPW","listings":[{"section":"A2","price":12500}]}')
+    expect(r.partial).toBe(false)
+    expect(r.value.listings).toHaveLength(1)
+    expect(r.value.seller_label).toBe('PPW')
+  })
+
+  it('尾逗号(模型偶发 ,] / ,}) → 容忍解析，partial:false', () => {
+    const r = salvageJson('{"listings":[{"price":1},{"price":2},]}')
+    expect(r.partial).toBe(false)
+    expect(r.value.listings).toHaveLength(2)
+  })
+
+  it('数组中途被截断 → 救回前面已完整的行，标 partial:true', () => {
+    // 3 行里第 3 行写到一半就断了（没有闭合括号）——典型的 max_tokens 截断
+    const truncated = '{"seller_label":"GMMTV澳门","listings":['
+      + '{"section":"102","row":"N","price":2000},'
+      + '{"section":"102","row":"Q","price":2000},'
+      + '{"section":"101","row":"R","pri'
+    const r = salvageJson(truncated)
+    expect(r.partial).toBe(true)
+    expect(r.value.listings).toHaveLength(2)                 // 只救回完整的前 2 行
+    expect(r.value.seller_label).toBe('GMMTV澳门')            // preamble 字段保住
+    expect(r.value.listings[1]).toMatchObject({ section: '102', row: 'Q', price: 2000 })
+  })
+
+  it('截断发生在第一行内部（一条完整的都没有）→ value:null，交上层重试', () => {
+    const r = salvageJson('{"listings":[{"section":"102","ro')
+    expect(r.value).toBe(null)
+    expect(r.partial).toBe(false)
+  })
+
+  it('海报 price_tiers 截断同样能救回', () => {
+    const r = salvageJson('{"legend":[],"price_tiers":[{"section":"A2","face_price":7900},{"section":"A1","fac')
+    expect(r.partial).toBe(true)
+    expect(r.value.price_tiers).toHaveLength(1)
+    expect(r.value.price_tiers[0]).toMatchObject({ section: 'A2', face_price: 7900 })
+  })
+
+  it('纯废话 → value:null', () => {
+    expect(salvageJson('抱歉我看不清').value).toBe(null)
   })
 })

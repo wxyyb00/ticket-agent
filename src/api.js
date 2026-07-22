@@ -33,6 +33,9 @@ export const login = (passcode) =>
 export const listEvents = () => jsonFetch('/api/events')
 export const createEvent = (body) =>
   jsonFetch('/api/events', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+// 编辑演唱会基本信息（概览页「编辑」）。只发要改的字段。
+export const updateEvent = (id, body) =>
+  jsonFetch(`/api/events/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 // 删整场（连带原价/报价/上传图/关注）。**不可逆、无备份**。响应带回删除后的 events 列表，省一个来回。
 export const deleteEvent = (id) => jsonFetch(`/api/events/${id}`, { method: 'DELETE' })
 
@@ -48,6 +51,12 @@ export const parsePoster = (files, eventId, eventContext = '') => {
 export const confirmTiers = (body) =>
   jsonFetch('/api/event-tiers/confirm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 export const getTiers = (eventId) => jsonFetch(`/api/event-tiers?event_id=${eventId}`)
+// 待核对原价（自动 seed 的 provisional 档）核对/改/删
+export const reviewTiers = (event_id) =>
+  jsonFetch('/api/event-tiers/review', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ event_id }) })
+export const patchTier = (id, body) =>
+  jsonFetch(`/api/event-tiers/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+export const deleteTier = (id) => jsonFetch(`/api/event-tiers/${id}`, { method: 'DELETE' })
 export const getEventPosters = (eventId) => jsonFetch(`/api/event-posters?event_id=${eventId}`)
 
 // 该 event 已有的表名列表（下拉选择用，挡脏表名）

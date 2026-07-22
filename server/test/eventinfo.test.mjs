@@ -39,3 +39,13 @@ describe('computeEventInfoFill 海报补全空白基本信息', () => {
     expect(computeEventInfoFill({ city: '' }, null)).toEqual({})
   })
 })
+
+describe('FX_DEFAULT 票面币种默认汇率', () => {
+  it('含常见币种默认汇率（港币/澳门币/日元/美元/欧元）', () => {
+    for (const c of ['CNY', 'THB', 'KRW', 'HKD', 'MOP', 'JPY', 'USD', 'EUR']) {
+      expect(typeof FX_DEFAULT[c]).toBe('number')
+    }
+    expect(FX_DEFAULT.CNY).toBe(1)
+    expect(FX_DEFAULT.HKD).toBeGreaterThan(0)
+  })
+})

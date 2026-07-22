@@ -130,6 +130,16 @@ describe('UploadPage 解析中的取消按钮', () => {
     expect(note).not.toContain('已取消')
   })
 
+  it('切换演唱会（卸载本组件）时中断正在解析的请求 —— 不把「解析中」带到别的场', async () => {
+    let captured
+    parseImage.mockImplementationOnce((f, id, ctx, signal) => { captured = signal; return pending().p })
+    const u = await renderPage()
+    await act(async () => { pickFiles('1.jpg') })
+    expect(captured.aborted).toBe(false)
+    await act(async () => { u.unmount() })          // App 按 event.id key，切场=卸载旧实例
+    expect(captured.aborted).toBe(true)             // ← 回归点：切走时真的中断了，不残留 busy
+  })
+
   it('点取消不会误触发 dropzone 的选文件（事件不冒泡）', async () => {
     const a = pending()
     parseImage.mockReturnValueOnce(a.p)

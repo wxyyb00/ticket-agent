@@ -9,9 +9,13 @@ vi.mock('../api.js', () => ({
   getEventPosters: vi.fn(() => Promise.resolve([])),
   getFaceCheck: vi.fn(() => Promise.resolve({ suggestions: [] })),
   applyFaceFix: vi.fn(() => Promise.resolve({ updated: 1, inserted: 0 })),
+  reviewTiers: vi.fn(() => Promise.resolve({ confirmed: 1 })),
+  patchTier: vi.fn(() => Promise.resolve({})),
+  deleteTier: vi.fn(() => Promise.resolve({ ok: true })),
   deleteEvent: vi.fn(() => Promise.resolve({ artist: 'PPW', deleted: { listings: 1, uploads: 2, tiers: 3 }, events: [] })),
+  updateEvent: vi.fn((id, body) => Promise.resolve({ id, ...body })),
 }))
-import { deleteEvent, getFaceCheck, applyFaceFix } from '../api.js'
+import { deleteEvent, getFaceCheck, applyFaceFix, getTiers, reviewTiers, patchTier, deleteTier, updateEvent } from '../api.js'
 
 const EV = (over = {}) => ({
   id: 1, artist: 'PPW', tour_name: '', city: '曼谷', venue: '', show_dates: '',
@@ -34,6 +38,38 @@ const typeName = (ph, v) => fireEvent.change(screen.getByPlaceholderText(ph), { 
 
 beforeEach(() => { vi.clearAllMocks() })
 afterEach(cleanup)
+
+describe('InfoPage 编辑基本信息', () => {
+  const openEdit = () => fireEvent.click(screen.getByText('✎ 编辑信息'))
+
+  it('点「编辑信息」弹出表单，预填当前信息', async () => {
+    await renderInfo({ event: EV({ artist: 'PPW', city: '曼谷' }) })
+    openEdit()
+    expect(screen.getByText('✎ 编辑演唱会信息')).toBeTruthy()
+    expect(screen.getByDisplayValue('PPW')).toBeTruthy()       // artist 预填
+    expect(screen.getByDisplayValue('曼谷')).toBeTruthy()       // city 预填
+  })
+
+  it('改艺人名保存 → 调 updateEvent 带改动、并回调 onUpdated', async () => {
+    const onUpdated = vi.fn()
+    await renderInfo({ event: EV({ artist: 'PPW' }), onUpdated })
+    openEdit()
+    fireEvent.change(screen.getByDisplayValue('PPW'), { target: { value: 'PPW曼谷' } })
+    await act(async () => { fireEvent.click(screen.getByText('保存')) })
+    expect(updateEvent).toHaveBeenCalledWith(1, expect.objectContaining({ artist: 'PPW曼谷' }))
+    expect(onUpdated).toHaveBeenCalled()
+    await waitFor(() => expect(screen.queryByText('✎ 编辑演唱会信息')).toBeNull())  // 保存后关闭
+  })
+
+  it('艺人名清空 → 不调 updateEvent，提示必填', async () => {
+    await renderInfo({ event: EV({ artist: 'PPW' }) })
+    openEdit()
+    fireEvent.change(screen.getByDisplayValue('PPW'), { target: { value: '  ' } })
+    await act(async () => { fireEvent.click(screen.getByText('保存')) })
+    expect(updateEvent).not.toHaveBeenCalled()
+    expect(screen.getByText('艺人/团体必填')).toBeTruthy()
+  })
+})
 
 describe('InfoPage 删除整场：确认门槛', () => {
   it('如实列出删除影响面（别让用户不知道自己在删什么）', async () => {
@@ -163,5 +199,51 @@ describe('InfoPage 报价截图校对（原价互校）', () => {
     await renderInfo({ event: EV() })
     expect(screen.getByText(/多档票价/)).toBeTruthy()
     expect(screen.queryByText('采纳 6500')).toBeNull()
+  })
+})
+
+describe('InfoPage 待核对原价（报价截图自动 seed）', () => {
+  const TIER = (over = {}) => ({
+    id: 11, event_id: 1, section: 'B2', face_price: 7900, currency: 'THB',
+    provisional: 1, source_excerpt: '自动·来自报价截图(3 条一致)', ...over,
+  })
+
+  it('无 provisional 档时不渲染待核对块（无事不扰）', async () => {
+    getTiers.mockResolvedValueOnce([TIER({ provisional: 0 })])
+    await renderInfo({ event: EV() })
+    expect(screen.queryByText(/待核对原价/)).toBeNull()
+  })
+
+  it('有 provisional 档：表里标「待核对」badge + 出现待核对块', async () => {
+    getTiers.mockResolvedValueOnce([TIER()])
+    await renderInfo({ event: EV() })
+    expect(screen.getByText('待核对')).toBeTruthy()            // 票价种类表内的 badge
+    expect(screen.getByText(/待核对原价/)).toBeTruthy()         // 待核对块标题
+    expect(screen.getByText('全部确认无误')).toBeTruthy()
+  })
+
+  it('点「全部确认无误」调 reviewTiers 并重拉 tiers', async () => {
+    getTiers.mockResolvedValueOnce([TIER()])   // 首屏
+    getTiers.mockResolvedValueOnce([TIER({ provisional: 0 })])  // 确认后重拉
+    await renderInfo({ event: EV() })
+    await act(async () => { fireEvent.click(screen.getByText('全部确认无误')) })
+    expect(reviewTiers).toHaveBeenCalledWith(1)
+    await waitFor(() => expect(screen.queryByText('全部确认无误')).toBeNull())
+  })
+
+  it('逐个确认调 patchTier(provisional:0)', async () => {
+    getTiers.mockResolvedValueOnce([TIER()])
+    getTiers.mockResolvedValueOnce([TIER({ provisional: 0 })])
+    await renderInfo({ event: EV() })
+    await act(async () => { fireEvent.click(screen.getByText('✓ 确认')) })
+    expect(patchTier).toHaveBeenCalledWith(11, { provisional: 0 })
+  })
+
+  it('删除调 deleteTier', async () => {
+    getTiers.mockResolvedValueOnce([TIER()])
+    getTiers.mockResolvedValueOnce([])
+    await renderInfo({ event: EV() })
+    await act(async () => { fireEvent.click(screen.getByText('✕ 删')) })
+    expect(deleteTier).toHaveBeenCalledWith(11)
   })
 })

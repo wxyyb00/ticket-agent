@@ -2,6 +2,7 @@ import { useState, useRef } from 'react'
 import { createEvent, parsePoster, confirmTiers, deleteUpload } from '../api.js'
 // 直接用后端那份纯函数（零依赖），避免前后端两套拆分规则漂移
 import { splitSections } from '../../server/lib/normalize.mjs'
+import { FX_DEFAULT, CURRENCIES } from '../../server/lib/eventinfo.mjs'
 
 // 这几类问题要拦下来问用户（与后端 POSTER_BLOCKING 一致）
 const POSTER_BLOCKING = new Set(['not_poster', 'is_ticket_table', 'artist_mismatch'])
@@ -210,11 +211,8 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
               <div className="row" style={{ gap: 12, marginTop: 12, alignItems: 'flex-end' }}>
                 <label className="field" style={{ maxWidth: 150 }}>票面币种
                   <select className="inp" value={form.face_currency}
-                    onChange={(e) => { const c = e.target.value; setForm({ ...form, face_currency: c, face_fx_to_cny: c === 'THB' ? 0.21 : c === 'KRW' ? 0.0053 : c === 'CNY' ? 1 : form.face_fx_to_cny }) }}>
-                    <option value="CNY">人民币 CNY</option>
-                    <option value="THB">泰铢 THB</option>
-                    <option value="KRW">韩元 KRW</option>
-                    <option value="other">其他</option>
+                    onChange={(e) => { const c = e.target.value; setForm({ ...form, face_currency: c, face_fx_to_cny: FX_DEFAULT[c] ?? form.face_fx_to_cny }) }}>
+                    {CURRENCIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
                   </select>
                 </label>
                 <label className="field" style={{ maxWidth: 200 }}>票面→人民币汇率

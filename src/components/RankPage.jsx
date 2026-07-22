@@ -65,6 +65,8 @@ export default function RankPage({ event }) {
   }
 
   const sectionOptions = [...new Set(sections.map((s) => s.section).filter(Boolean))]
+  // 把原价基准按「票种/类型 + 原价」归组，许愿池可一键把一整档的所有区加进去（省得一个个选）。
+  const tierGroups = groupTiers(sections)
 
   return (
     <div>
@@ -106,7 +108,7 @@ export default function RankPage({ event }) {
 
         <div style={{ marginTop: 16 }}>
           <div className="section-title">🪄 许愿池 <span className="muted" style={{ fontWeight: 400 }}>· 越靠前越想要，拖动换顺序</span></div>
-          <WishPool value={tiers} onChange={setTiers} options={sectionOptions} />
+          <WishPool value={tiers} onChange={setTiers} options={sectionOptions} groups={tierGroups} />
           <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
             提示：字母排(如 AH/BG)会尽力估算名次，可能不精确；这类分区建议"排数上限"留空，靠分区+备注判断。
           </div>
@@ -210,4 +212,20 @@ export default function RankPage({ event }) {
 
 function fmtRow(r) {
   return r.row_label ? `${r.row_label}排` : ''
+}
+
+// 把 event_tiers 行按「票种名(或类型) + 原价」归组，每组含该档覆盖的所有区。
+// 供许愿池「一键加整档」用。按原价从高到低排（贵的通常更想坐，排前面）。
+export function groupTiers(tiers) {
+  const m = new Map()
+  for (const s of tiers || []) {
+    if (!s.section) continue
+    const name = s.tier_name || s.section_type || ''
+    const price = s.face_price ?? null
+    const key = `${name}|${price ?? ''}`
+    let g = m.get(key)
+    if (!g) { g = { name, price, sections: [] }; m.set(key, g) }
+    if (!g.sections.includes(s.section)) g.sections.push(s.section)
+  }
+  return [...m.values()].sort((a, b) => (b.price ?? -1) - (a.price ?? -1))
 }

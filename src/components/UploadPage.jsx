@@ -38,9 +38,9 @@ export default function UploadPage({ event, hasKey }) {
   const ctx = `${event.artist} ${event.city || ''} ${event.venue || ''}`.trim()
   const loadUploads = () => listUploads(event.id).then(setUploads).catch(() => setUploads([]))
   useEffect(() => { loadUploads() }, [event.id])
-  // 组件卸载（切换演唱会时按 key 重建=卸载旧实例）→ 中断正在解析的那张 + 停掉批处理循环，
-  // 别让上一场的网络请求继续跑。已入库的照常留在原来那场，不受影响。
-  useEffect(() => () => { cancelRef.current = true; abortRef.current?.abort() }, [])
+  // 说明：本组件在 App 里按 event.id key，切场=卸载旧实例、挂载新实例 → 解析中(busy)的状态
+  // 天然不会串场。**故意不在卸载时 abort**：切场时那张要在后台继续解析、照常入库到原来那场，
+  // 别把用户传的图默默丢了（abort 会让它既不出结果也不报错）。已入库的不受影响。
 
   // 把一次解析结果入库，返回 { inserted, seeded }（日期 hint 逐张生效）；不设 notice / 不 loadUploads，交调用方。
   // seeded = 后端从这批报价截图自动建立的「待核对」原价档数（去概览页确认）。

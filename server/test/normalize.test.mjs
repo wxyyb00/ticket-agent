@@ -82,6 +82,11 @@ describe('normalizeDate', () => {
     expect(normalizeDate('8/23')).toBe('8.23')
     expect(normalizeDate('2026-08-21')).toBe('8.21')
   })
+  it('无分隔的 YYYYMMDD 也归一（否则同一天裂成两个日期）', () => {
+    expect(normalizeDate('20260808')).toBe('8.8')
+    expect(normalizeDate('20260821')).toBe('8.21')
+    expect(normalizeDate('20260808')).toBe(normalizeDate('8.8'))   // 和 "8.8" 归到同一个
+  })
 })
 
 describe('parsePrice', () => {

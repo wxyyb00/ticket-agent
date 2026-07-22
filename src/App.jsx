@@ -106,7 +106,7 @@ export default function App() {
                 // 删的是当前选中场 → 切到剩下的第一场；一场不剩则回空态引导页
                 if (deletedId === eventId) setEventId(evs[0]?.id ?? null)
                 setDeletedNote(`已删除「${r.artist}」：${r.deleted.listings} 条报价、${r.deleted.uploads} 张上传、${r.deleted.tiers} 条原价基准。`)
-              }} />
+              }} onUpdated={() => reloadEvents()} />
             )}
             {tab === 'upload' && <UploadPage event={currentEvent} hasKey={config?.hasKey} />}
             {tab === 'rank' && <RankPage event={currentEvent} />}

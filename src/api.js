@@ -33,6 +33,9 @@ export const login = (passcode) =>
 export const listEvents = () => jsonFetch('/api/events')
 export const createEvent = (body) =>
   jsonFetch('/api/events', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+// 编辑演唱会基本信息（概览页「编辑」）。只发要改的字段。
+export const updateEvent = (id, body) =>
+  jsonFetch(`/api/events/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 // 删整场（连带原价/报价/上传图/关注）。**不可逆、无备份**。响应带回删除后的 events 列表，省一个来回。
 export const deleteEvent = (id) => jsonFetch(`/api/events/${id}`, { method: 'DELETE' })
 

@@ -121,6 +121,25 @@ app.post('/api/events', (req, res) => {
   res.json(db.prepare('SELECT * FROM events WHERE id=?').get(info.lastInsertRowid))
 })
 
+// 编辑演唱会基本信息（概览页「编辑」）。只改传来的列（部分 patch）；列名取自固定白名单，
+// 不接受任意列名（值仍走参数化，防注入）。artist 若传必须非空（它是身份/删除确认锚点）。
+const EDITABLE_EVENT_COLS = new Set(['artist', 'tour_name', 'city', 'venue', 'show_dates', 'face_currency', 'face_fx_to_cny'])
+app.patch('/api/events/:id', (req, res) => {
+  const id = Number(req.params.id)
+  const ev = db.prepare('SELECT * FROM events WHERE id=?').get(id)
+  if (!ev) return res.status(404).json({ error: '演唱会不存在' })
+  const sets = [], vals = []
+  for (const [k, v] of Object.entries(req.body || {})) {
+    if (!EDITABLE_EVENT_COLS.has(k)) continue
+    if (k === 'artist' && !String(v ?? '').trim()) return res.status(400).json({ error: '艺人/团体不能为空' })
+    if (k === 'face_fx_to_cny') { sets.push('face_fx_to_cny=?'); vals.push(v != null && v !== '' ? Number(v) : 1); continue }
+    sets.push(`${k}=?`); vals.push(v === '' ? null : v ?? null)
+  }
+  if (!sets.length) return res.status(400).json({ error: '没有可更新的字段' })
+  db.prepare(`UPDATE events SET ${sets.join(', ')} WHERE id=?`).run(...vals, id)
+  res.json(db.prepare('SELECT * FROM events WHERE id=?').get(id))
+})
+
 function fileUrlOf(uploadRow) {
   return uploadRow.file_path ? `/api/files/${uploadRow.file_path}` : null
 }

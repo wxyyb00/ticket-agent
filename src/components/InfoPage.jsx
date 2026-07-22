@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { getTiers, getEventPosters, deleteEvent, getFaceCheck, applyFaceFix, reviewTiers, patchTier, deleteTier } from '../api.js'
 import SourceViewer from './SourceViewer.jsx'
+import EditEventModal from './EditEventModal.jsx'
 
 // 演唱会概览：基本信息 + 票价种类(票种名/颜色/原价/分区) + 座位图海报(可放大) + 删除整场。
-export default function InfoPage({ event, onDeleted }) {
+export default function InfoPage({ event, onDeleted, onUpdated }) {
+  const [editing, setEditing] = useState(false)
   const [tiers, setTiers] = useState([])
   const [posters, setPosters] = useState([])
   const [zoom, setZoom] = useState(null)
@@ -64,6 +66,7 @@ export default function InfoPage({ event, onDeleted }) {
     // ⚠️ deleting 必须一起重置：删成功后组件不会卸载（只是换了 event 属性），
     // 漏掉它会让 deleting 永远停在 true —— 下一场的删除按钮一进来就转圈、取消也被 disabled 卡死。
     setConfirming(false); setTyped(''); setDelErr(null); setDeleting(false)
+    setEditing(false)   // 切换场次时收起编辑弹窗
   }, [event.id])
 
   const fx = Number(event.face_fx_to_cny) || 1
@@ -93,7 +96,11 @@ export default function InfoPage({ event, onDeleted }) {
   return (
     <div>
       <div className="card">
-        <h2>{event.artist}{event.tour_name ? ` · ${event.tour_name}` : ''}</h2>
+        <div className="row">
+          <h2>{event.artist}{event.tour_name ? ` · ${event.tour_name}` : ''}</h2>
+          <div className="spacer" />
+          <button className="btn sm" onClick={() => setEditing(true)}>✎ 编辑信息</button>
+        </div>
         <div className="info-grid" style={{ marginTop: 12 }}>
           {meta.map(([k, v]) => (
             <div key={k} className="info-item">
@@ -265,6 +272,9 @@ export default function InfoPage({ event, onDeleted }) {
         <div className="zoom-overlay" onClick={() => setZoom(null)}><img src={zoom} alt="放大" /></div>
       )}
       {src && <SourceViewer uploadId={src.upload_id} excerpt={src.source_excerpt} bbox={src.source_bbox} onClose={() => setSrc(null)} />}
+      {editing && (
+        <EditEventModal event={event} onClose={() => setEditing(false)} onSaved={(u) => onUpdated?.(u)} />
+      )}
     </div>
   )
 }

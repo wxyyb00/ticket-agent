@@ -20,6 +20,11 @@
 - **claim done 前必须真跑验证**(见下),别凭感觉说完成。
 - **改完更新状态**:结束前更新 `progress.md` 和 `feature_list.json`(状态+证据)。
 - **留在范围内 / Stay in scope**:不碰与当前特性无关的文件。
+- **枚举/选项/映射改全,别复制粘贴(DRY)**:动某个枚举/下拉选项/字段映射前,先 `grep` 数清有几处副本;
+  ≥2 处就**先抽成单一 export 常量再改**,让各处 import,绝不复制一份新的——复制的清单必然漂移。
+  已落地:币种下拉 = `server/lib/eventinfo.mjs` 的 `CURRENCIES`(+`FX_DEFAULT`),`EventModal`/`EditEventModal` 都 import。
+  ⚠️ 实测踩坑:加币种时只改了建场弹窗、把旧的 4 币种列表复制进了新建的编辑弹窗,用户实测才发现漏了 HKD/JPY 等。
+  **新建同类组件时尤其别"照着老的复制一份"——老的可能正是没更新的那份。**
 - **留干净状态 / clean restartable state**:下个会话能立即 `./init.sh`。
 
 ## 项目不变量(务必遵守 — 违反会破坏正确性或重踩已回退的坑)

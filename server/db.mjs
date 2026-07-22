@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS event_tiers (
   currency         TEXT DEFAULT 'CNY',
   poster_upload_id INTEGER REFERENCES uploads(id),
   source_excerpt   TEXT,                     -- 海报上逐字读到的原文
+  provisional      INTEGER DEFAULT 0,        -- 1=报价截图自动建、待核对；0=海报确认/手动/权威
   created_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -100,6 +101,9 @@ for (const stmt of [
   "ALTER TABLE uploads ADD COLUMN seller_label TEXT",
   "ALTER TABLE uploads ADD COLUMN quote_date TEXT",
   "ALTER TABLE event_tiers ADD COLUMN tier_name TEXT",   // 票种/档位名：VIP/MG/内场… 支持同价不同票种
+  // provisional=1：报价截图自动建的原价基准，待人工核对；0=海报确认/手动/老数据，均视为权威。
+  // 存量库 ADD 后老档全默认 0（不误标待核对）。
+  "ALTER TABLE event_tiers ADD COLUMN provisional INTEGER DEFAULT 0",
 ]) {
   try { db.exec(stmt) } catch { /* 列已存在 */ }
 }

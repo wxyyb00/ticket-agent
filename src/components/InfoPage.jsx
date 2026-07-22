@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import { getTiers, getEventPosters, deleteEvent, getFaceCheck, applyFaceFix } from '../api.js'
+import { getTiers, getEventPosters, deleteEvent, getFaceCheck, applyFaceFix, reviewTiers, patchTier, deleteTier } from '../api.js'
 import SourceViewer from './SourceViewer.jsx'
+import EditEventModal from './EditEventModal.jsx'
 
 // 演唱会概览：基本信息 + 票价种类(票种名/颜色/原价/分区) + 座位图海报(可放大) + 删除整场。
-export default function InfoPage({ event, onDeleted }) {
+export default function InfoPage({ event, onDeleted, onUpdated }) {
+  const [editing, setEditing] = useState(false)
   const [tiers, setTiers] = useState([])
   const [posters, setPosters] = useState([])
   const [zoom, setZoom] = useState(null)
@@ -17,6 +19,10 @@ export default function InfoPage({ event, onDeleted }) {
   const [applying, setApplying] = useState(null)   // 正在采纳的 section
   const [faceMsg, setFaceMsg] = useState(null)
   const [src, setSrc] = useState(null)
+  // 待核对原价（报价截图自动 seed 的 provisional 档）：核对/改价/删
+  const [tierMsg, setTierMsg] = useState(null)
+  const [editTier, setEditTier] = useState(null)   // { id, value } 正在改价的档
+  const [busyTier, setBusyTier] = useState(null)   // 正在操作的档 id，或 'all'
 
   async function doDelete() {
     setDeleting(true); setDelErr(null)
@@ -37,15 +43,30 @@ export default function InfoPage({ event, onDeleted }) {
     } catch (e) { setFaceMsg(`采纳失败：${e.message}`) } finally { setApplying(null) }
   }
 
+  // 待核对原价：全部确认 / 逐个确认 / 改价 / 删除。fn 返回 ok 提示文案（可空），改完重拉 tiers。
+  async function runTier(id, fn) {
+    setBusyTier(id); setTierMsg(null)
+    try { const msg = await fn(); setTiers(await getTiers(event.id)); if (msg) setTierMsg(msg) }
+    catch (e) { setTierMsg(`操作失败：${e.message}`) } finally { setBusyTier(null) }
+  }
+  const confirmAllTiers = () => runTier('all', async () => {
+    const r = await reviewTiers(event.id); return `✓ 已确认 ${r.confirmed} 个区的原价`
+  })
+  const confirmOneTier = (t) => runTier(t.id, () => patchTier(t.id, { provisional: 0 }))
+  const removeOneTier = (t) => runTier(t.id, () => deleteTier(t.id))
+  const saveTierEdit = () => { const t = editTier; runTier(t.id, async () => { await patchTier(t.id, { face_price: t.value }); setEditTier(null) }) }
+
   useEffect(() => {
     getTiers(event.id).then(setTiers).catch(() => setTiers([]))
     getEventPosters(event.id).then(setPosters).catch(() => setPosters([]))
     getFaceCheck(event.id).then((r) => setFaceSug(r.suggestions || [])).catch(() => setFaceSug([]))
     setFaceMsg(null); setApplying(null)
+    setTierMsg(null); setEditTier(null); setBusyTier(null)
     // 切换场次时收起删除确认，别把「已打好的确认名」带到另一场去。
     // ⚠️ deleting 必须一起重置：删成功后组件不会卸载（只是换了 event 属性），
     // 漏掉它会让 deleting 永远停在 true —— 下一场的删除按钮一进来就转圈、取消也被 disabled 卡死。
     setConfirming(false); setTyped(''); setDelErr(null); setDeleting(false)
+    setEditing(false)   // 切换场次时收起编辑弹窗
   }, [event.id])
 
   const fx = Number(event.face_fx_to_cny) || 1
@@ -60,6 +81,9 @@ export default function InfoPage({ event, onDeleted }) {
   }
   const priceGroups = [...byPrice.entries()].sort((a, b) => (b[0] === '—' ? -1 : a[0] === '—' ? 1 : b[0] - a[0]))
 
+  // 待核对：报价截图自动 seed、还没人工确认的档（provisional=1）
+  const pending = tiers.filter((t) => t.provisional)
+
   const meta = [
     ['艺人 / 团体', event.artist],
     ['巡演名', event.tour_name],
@@ -72,7 +96,11 @@ export default function InfoPage({ event, onDeleted }) {
   return (
     <div>
       <div className="card">
-        <h2>{event.artist}{event.tour_name ? ` · ${event.tour_name}` : ''}</h2>
+        <div className="row">
+          <h2>{event.artist}{event.tour_name ? ` · ${event.tour_name}` : ''}</h2>
+          <div className="spacer" />
+          <button className="btn sm" onClick={() => setEditing(true)}>✎ 编辑信息</button>
+        </div>
         <div className="info-grid" style={{ marginTop: 12 }}>
           {meta.map(([k, v]) => (
             <div key={k} className="info-item">
@@ -101,12 +129,59 @@ export default function InfoPage({ event, onDeleted }) {
                       {j === 0 && <td rowSpan={byName.size}><b>{price === '—' ? '—' : `${price} ${cur}`}</b></td>}
                       {cur !== 'CNY' && j === 0 && <td rowSpan={byName.size} className="muted">{price === '—' ? '—' : `¥${Math.round(price * fx)}`}</td>}
                       <td>{name !== '—' ? <span className="badge accent">{name}</span> : <span className="muted">—</span>}</td>
-                      <td>{ts.map((t) => t.section).filter(Boolean).join('、') || <span className="muted">—</span>}</td>
+                      <td>
+                        {ts.map((t) => t.section).filter(Boolean).join('、') || <span className="muted">—</span>}
+                        {ts.some((t) => t.provisional) && <span className="badge warn" style={{ marginLeft: 6 }}>待核对</span>}
+                      </td>
                     </tr>
                   ))
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* 待核对原价：上传报价时自动从报价截图 seed 的档，等人工一眼确认。海报之后再传会覆盖它（海报权威）。 */}
+        {pending.length > 0 && (
+          <div className="face-check">
+            <div className="row" style={{ marginBottom: 6 }}>
+              <div className="section-title">🕓 待核对原价 <span className="muted">· 来自报价截图自动填，请核对</span></div>
+              <div className="spacer" />
+              <button className="btn sm primary" disabled={busyTier != null} onClick={confirmAllTiers}>
+                {busyTier === 'all' ? <span className="spin" /> : '全部确认无误'}
+              </button>
+            </div>
+            {tierMsg && <div className={`notice ${tierMsg.startsWith('✓') ? 'ok' : 'err'}`}>{tierMsg}</div>}
+            {pending.map((t) => (
+              <div key={t.id} className="face-check-row">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <b>{t.section}</b>{' '}
+                  {editTier?.id === t.id ? (
+                    <input className="inp" type="number" step="1" style={{ width: 120 }} autoFocus
+                      value={editTier.value} onChange={(e) => setEditTier({ id: t.id, value: e.target.value })} />
+                  ) : (
+                    <>原价 <b>{t.face_price} {cur}</b></>
+                  )}
+                  <span className="muted" style={{ marginLeft: 6 }}>{t.source_excerpt || '来自报价截图'}</span>
+                </div>
+                {editTier?.id === t.id ? (
+                  <>
+                    <button className="btn sm primary" disabled={busyTier != null} onClick={saveTierEdit}>
+                      {busyTier === t.id ? <span className="spin" /> : '保存'}
+                    </button>
+                    <button className="btn sm" onClick={() => setEditTier(null)}>取消</button>
+                  </>
+                ) : (
+                  <>
+                    <button className="btn sm" disabled={busyTier != null} onClick={() => confirmOneTier(t)}>
+                      {busyTier === t.id ? <span className="spin" /> : '✓ 确认'}
+                    </button>
+                    <button className="btn sm" disabled={busyTier != null} onClick={() => setEditTier({ id: t.id, value: t.face_price ?? '' })}>✎ 改价</button>
+                    <button className="btn sm danger" disabled={busyTier != null} onClick={() => removeOneTier(t)}>✕ 删</button>
+                  </>
+                )}
+              </div>
+            ))}
           </div>
         )}
 
@@ -197,6 +272,9 @@ export default function InfoPage({ event, onDeleted }) {
         <div className="zoom-overlay" onClick={() => setZoom(null)}><img src={zoom} alt="放大" /></div>
       )}
       {src && <SourceViewer uploadId={src.upload_id} excerpt={src.source_excerpt} bbox={src.source_bbox} onClose={() => setSrc(null)} />}
+      {editing && (
+        <EditEventModal event={event} onClose={() => setEditing(false)} onSaved={(u) => onUpdated?.(u)} />
+      )}
     </div>
   )
 }

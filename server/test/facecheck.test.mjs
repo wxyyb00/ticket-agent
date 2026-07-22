@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { compareFaces } from '../lib/facecheck.mjs'
+import { compareFaces, autoSeedFaces } from '../lib/facecheck.mjs'
 
 const L = (section, face, extra = {}) => ({
   id: extra.id ?? 0, upload_id: extra.upload_id ?? 1,
@@ -80,5 +80,38 @@ describe('compareFaces 报价原价互校海报', () => {
       [T('Z9', 900), T('A4', 5500)],
     )
     expect(out.map((s) => s.section)).toEqual(['A4', 'Z9'])
+  })
+})
+
+describe('autoSeedFaces 报价截图自动建立原价基准（待核对）', () => {
+  it('tiers 里没有的区 + ≥2 条一致 → 自动 seed', () => {
+    const seeds = autoSeedFaces([L('SM', 9800), L('SM', 9800)], [])
+    expect(seeds).toEqual([{ section: 'SM', face_price: 9800, votes: 2 }])
+  })
+
+  it('已存在的区不重复 seed（绝不覆盖已有档）', () => {
+    // A4 已在 tiers（且对得上）→ compareFaces 不产出 → 不 seed
+    const seeds = autoSeedFaces([L('A4', 6500), L('A4', 6500)], [T('A4', 6500)])
+    expect(seeds).toEqual([])
+  })
+
+  it('mismatch（tiers 有该区但对不上）不 seed —— 冲突交给人工校对，不静默改价', () => {
+    const seeds = autoSeedFaces([L('A4', 6500), L('A4', 6500)], [T('A4', 5500)])
+    expect(seeds).toEqual([])   // kind==='mismatch'，被 filter 掉
+  })
+
+  it('孤证（仅 1 条报价）不 seed，留给 face-check 存疑建议', () => {
+    const seeds = autoSeedFaces([L('C1', 5000)], [])
+    expect(seeds).toEqual([])
+  })
+
+  it('多区混合：只挑 confident+missing 的', () => {
+    const seeds = autoSeedFaces(
+      [L('SM', 9800), L('SM', 9800),   // missing + confident → seed
+       L('C1', 5000),                   // missing 但孤证 → 不 seed
+       L('A4', 6500), L('A4', 6500)],   // 已有档 → 不 seed
+      [T('A4', 6500)],
+    )
+    expect(seeds).toEqual([{ section: 'SM', face_price: 9800, votes: 2 }])
   })
 })

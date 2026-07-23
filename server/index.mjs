@@ -15,7 +15,7 @@ import { normalizeListing, inferSectionType, normalizeSection, splitSections, pa
 import { fingerprint } from './lib/fingerprint.mjs'
 import { rankListings } from './lib/rank.mjs'
 import { attachFace } from './lib/markup.mjs'
-import { computeEventInfoFill } from './lib/eventinfo.mjs'
+import { computeEventInfoFill, isCurrencyCode } from './lib/eventinfo.mjs'
 import { dedupeSourcesByUpload, buildPositionTrack } from './lib/track.mjs'
 import { compareFaces, autoSeedFaces } from './lib/facecheck.mjs'
 import { checkUploadSanity, checkPosterSanity } from './lib/validate.mjs'
@@ -114,10 +114,13 @@ app.delete('/api/events/:id', (req, res) => {
 app.post('/api/events', (req, res) => {
   const { artist, tour_name, city, venue, show_dates, face_currency, face_fx_to_cny } = req.body || {}
   if (!artist) return res.status(400).json({ error: 'artist 必填' })
+  if (!isCurrencyCode(face_currency)) return res.status(400).json({ error: '\u7968\u9762\u5e01\u79cd\u5fc5\u9009' })
+  const faceFx = Number(face_fx_to_cny)
+  if (!Number.isFinite(faceFx) || faceFx <= 0) return res.status(400).json({ error: '\u7968\u9762\u6c47\u7387\u5fc5\u987b\u5927\u4e8e 0' })
   const info = db.prepare(
     'INSERT INTO events (artist, tour_name, city, venue, show_dates, face_currency, face_fx_to_cny) VALUES (?,?,?,?,?,?,?)'
   ).run(artist, tour_name ?? null, city ?? null, venue ?? null, show_dates ?? null,
-        face_currency || 'CNY', face_fx_to_cny != null ? Number(face_fx_to_cny) : 1)
+        face_currency, faceFx)
   res.json(db.prepare('SELECT * FROM events WHERE id=?').get(info.lastInsertRowid))
 })
 
@@ -278,7 +281,7 @@ app.get('/api/event-tiers', (req, res) => {
 app.get('/api/face-check', (req, res) => {
   const eventId = Number(req.query.event_id)
   if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
-  const listings = db.prepare('SELECT id, upload_id, section, face_price, seller_label, source_excerpt, source_bbox FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(eventId)
+  const listings = db.prepare('SELECT id, upload_id, section, price, face_price, seller_label, source_excerpt, source_bbox FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(eventId)
   const tiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(eventId)
   res.json({ suggestions: compareFaces(listings, tiers) })
 })
@@ -318,20 +321,50 @@ app.post('/api/event-tiers/review', (req, res) => {
   res.json({ confirmed: r.changes })
 })
 
-// 改一条档的原价 / 清待核对标记（逐个改价即视为核对）。
+// 改一条档：原价 / 待核对标记 / 区名 / 票种名 / 区域类别（概览页人工校对用）。
+// 只认白名单字段；手工改任一业务字段都视为已核对（provisional=0），除非显式传 provisional。
+const TIER_PATCH_COLS = ['section', 'tier_name', 'section_type', 'face_price', 'provisional']
 app.patch('/api/event-tiers/:id', (req, res) => {
   const id = Number(req.params.id)
   const cur = db.prepare('SELECT * FROM event_tiers WHERE id=?').get(id)
   if (!cur) return res.status(404).json({ error: 'not found' })
-  const price = req.body?.face_price != null ? parsePrice(req.body.face_price) : cur.face_price
-  // 改了价默认就当核对过；也允许显式传 provisional。
-  const prov = req.body?.provisional != null ? (req.body.provisional ? 1 : 0)
-    : (req.body?.face_price != null ? 0 : cur.provisional)
-  db.prepare('UPDATE event_tiers SET face_price=?, provisional=? WHERE id=?').run(price, prov, id)
+  const b = req.body || {}
+  const touched = TIER_PATCH_COLS.some((k) => b[k] !== undefined)
+  // section 过 normalizeSection（改名场景，如 F102 → 102）；不许改成空
+  const section = b.section !== undefined ? normalizeSection(b.section) : cur.section
+  if (b.section !== undefined && !section) return res.status(400).json({ error: 'section 不能为空' })
+  const face_price = b.face_price !== undefined ? parsePrice(b.face_price) : cur.face_price
+  const tier_name = b.tier_name !== undefined ? (b.tier_name || null) : cur.tier_name
+  const section_type = b.section_type !== undefined ? (b.section_type || null) : cur.section_type
+  const prov = b.provisional != null ? (b.provisional ? 1 : 0) : (touched ? 0 : cur.provisional)
+  db.prepare('UPDATE event_tiers SET section=?, tier_name=?, section_type=?, face_price=?, provisional=? WHERE id=?')
+    .run(section, tier_name, section_type, face_price, prov, id)
   res.json(db.prepare('SELECT * FROM event_tiers WHERE id=?').get(id))
 })
 
-// 删一条档（删掉误建的自动原价）。
+// 新增一条档（概览页「加区 / 别名到某档 / 复制到某档」用）。section 过 splitSections 可展开多条。
+// 手动新增默认已核对（provisional 列默认 0）。
+app.post('/api/event-tiers', (req, res) => {
+  const { event_id, section, face_price, tier_name, section_type } = req.body || {}
+  const eventId = Number(event_id)
+  if (!eventId || section == null || String(section).trim() === '') {
+    return res.status(400).json({ error: 'event_id / section 必填' })
+  }
+  const secs = splitSections(section)
+  if (!secs.length) return res.status(400).json({ error: 'section 无效' })
+  const ev = db.prepare('SELECT face_currency FROM events WHERE id=?').get(eventId)
+  if (!ev) return res.status(404).json({ error: 'event 不存在' })
+  const ins = db.prepare(`INSERT INTO event_tiers (event_id, tier_name, section_type, section, face_price, currency, source_excerpt)
+    VALUES (?,?,?,?,?,?,?)`)
+  let n = 0
+  for (const sec of secs) {
+    ins.run(eventId, tier_name || null, section_type || inferSectionType(sec), sec, parsePrice(face_price), ev.face_currency || 'CNY', '概览页手动添加')
+    n++
+  }
+  res.json({ inserted: n })
+})
+
+// 删一条档（删掉误建的自动原价 / 错标副本）。
 app.delete('/api/event-tiers/:id', (req, res) => {
   db.prepare('DELETE FROM event_tiers WHERE id=?').run(Number(req.params.id))
   res.json({ ok: true })
@@ -470,7 +503,7 @@ app.post('/api/listings/confirm', (req, res) => {
   // 只对 tiers 里**还没有**的区、且**≥2 条报价一致**的自动填，标 provisional=1，
   // 概览页一眼确认即可。绝不覆盖已存在的档(海报确认/手动)；孤证走 face-check 存疑建议。
   let seeded = 0
-  const withFace = db.prepare('SELECT section, face_price FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(event_id)
+  const withFace = db.prepare('SELECT section, price, face_price, source_excerpt FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(event_id)
   const curTiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(event_id)
   const seeds = autoSeedFaces(withFace, curTiers)
   if (seeds.length) {

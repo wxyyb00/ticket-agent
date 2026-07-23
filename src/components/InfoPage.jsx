@@ -1,7 +1,49 @@
 import { useEffect, useState } from 'react'
-import { getTiers, getEventPosters, deleteEvent, getFaceCheck, applyFaceFix, reviewTiers, patchTier, deleteTier } from '../api.js'
+import { getTiers, getEventPosters, deleteEvent, getFaceCheck, applyFaceFix, reviewTiers, patchTier, deleteTier, addTier } from '../api.js'
+import { normalizeSection } from '../../server/lib/normalize.mjs'
+import { usePointerDrag } from '../lib/usePointerDrag.js'
 import SourceViewer from './SourceViewer.jsx'
 import EditEventModal from './EditEventModal.jsx'
+
+// 把 tiers 按「原价 + 票种名」归成可拖拽的档桶（校对编辑模式用）。
+// 只按 tier_name 归组（不掺 section_type），drop 落点无歧义：name → tier_name。
+// 拖拽的 drop key = 档桶在返回数组里的下标（一次拖拽内稳定）。
+export function buildTierBuckets(tiers) {
+  const m = new Map()
+  for (const t of tiers || []) {
+    const price = t.face_price ?? '—'
+    const name = t.tier_name || '—'
+    const gkey = `${price}|${name}`
+    if (!m.has(gkey)) m.set(gkey, { price, name, tiers: [] })
+    m.get(gkey).tiers.push(t)
+  }
+  return [...m.values()].sort((a, b) => (a.price === '—' ? 1 : b.price === '—' ? -1 : b.price - a.price))
+}
+
+function TierFormFields({ form, setForm, currency, busy, onSave, onCancel, showSection = false }) {
+  return (
+    <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+      {showSection && (
+        <label className="field grow">分区 *
+          <input className="inp" value={form.section} placeholder="如 A1,A2 或 F1-F8"
+            onChange={(e) => setForm({ ...form, section: e.target.value })} />
+        </label>
+      )}
+      <label className="field grow">票种名
+        <input className="inp" value={form.tier_name} placeholder="如 VIP / A Reserve"
+          onChange={(e) => setForm({ ...form, tier_name: e.target.value })} />
+      </label>
+      <label className="field" style={{ minWidth: 150 }}>原价（{currency}）
+        <input className="inp" type="number" min="0" step="1" value={form.face_price} placeholder="可留空"
+          onChange={(e) => setForm({ ...form, face_price: e.target.value })} />
+      </label>
+      <button className="btn sm primary" disabled={busy} onClick={onSave}>
+        {busy ? <span className="spin" /> : form.mode === 'add' ? '保存新增' : '保存修改'}
+      </button>
+      <button className="btn sm" disabled={busy} onClick={onCancel}>取消</button>
+    </div>
+  )
+}
 
 // 演唱会概览：基本信息 + 票价种类(票种名/颜色/原价/分区) + 座位图海报(可放大) + 删除整场。
 export default function InfoPage({ event, onDeleted, onUpdated }) {
@@ -23,6 +65,11 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
   const [tierMsg, setTierMsg] = useState(null)
   const [editTier, setEditTier] = useState(null)   // { id, value } 正在改价的档
   const [busyTier, setBusyTier] = useState(null)   // 正在操作的档 id，或 'all'
+  // 校对档位编辑模式：拖拽改档 / 改名 / 删 / Alt 拖复制 / 校对块「归到某档」
+  const [editingTiers, setEditingTiers] = useState(false)
+  const [tierForm, setTierForm] = useState(null)   // { mode, ids?, section, tier_name, face_price }
+  const [renameId, setRenameId] = useState(null)
+  const [renameVal, setRenameVal] = useState('')
 
   async function doDelete() {
     setDeleting(true); setDelErr(null)
@@ -46,15 +93,93 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
   // 待核对原价：全部确认 / 逐个确认 / 改价 / 删除。fn 返回 ok 提示文案（可空），改完重拉 tiers。
   async function runTier(id, fn) {
     setBusyTier(id); setTierMsg(null)
-    try { const msg = await fn(); setTiers(await getTiers(event.id)); if (msg) setTierMsg(msg) }
+    // ⚠️ 只收字符串当提示：fn 若不慎返回 API 响应对象，setTierMsg(对象) 会让
+    // 渲染 {tierMsg} 抛「Objects are not valid as a React child」→ 整页白屏。
+    try {
+      const msg = await fn()
+      const [t, fc] = await Promise.all([getTiers(event.id), getFaceCheck(event.id)])
+      setTiers(t); setFaceSug(fc.suggestions || [])
+      if (typeof msg === 'string') setTierMsg(msg)
+    }
     catch (e) { setTierMsg(`操作失败：${e.message}`) } finally { setBusyTier(null) }
   }
   const confirmAllTiers = () => runTier('all', async () => {
     const r = await reviewTiers(event.id); return `✓ 已确认 ${r.confirmed} 个区的原价`
   })
-  const confirmOneTier = (t) => runTier(t.id, () => patchTier(t.id, { provisional: 0 }))
-  const removeOneTier = (t) => runTier(t.id, () => deleteTier(t.id))
+  const confirmOneTier = (t) => runTier(t.id, async () => { await patchTier(t.id, { provisional: 0 }); return `✓ ${t.section} 原价已确认` })
+  const removeOneTier = (t) => runTier(t.id, async () => { await deleteTier(t.id); return `✓ 已删 ${t.section}` })
   const saveTierEdit = () => { const t = editTier; runTier(t.id, async () => { await patchTier(t.id, { face_price: t.value }); setEditTier(null) }) }
+
+  // ── 校对档位（3a 拖拽改档 / 改名 / 删，3b 归到某档）──────────────────
+  // 拖 chip 到某档：改这条 tier 的原价+票种；Alt 拖 = 复制一条（一区多价）。
+  function onTierDrop(data, overIdx, e) {
+    const target = buildTierBuckets(tiers)[overIdx]
+    if (!target) return
+    if (!e?.altKey && data.fromKey === overIdx) return   // 拖回原档且非复制 → 无操作
+    const face_price = target.price === '—' ? null : target.price
+    const tier_name = target.name === '—' ? null : target.name
+    runTier(data.id, async () => {
+      if (e?.altKey) { await addTier({ event_id: event.id, section: data.section, face_price, tier_name }); return `✓ 复制 ${data.section} 到 ${target.name}` }
+      await patchTier(data.id, { face_price, tier_name }); return `✓ ${data.section} → ${target.name}`
+    })
+  }
+  const tierDrag = usePointerDrag({ onDrop: onTierDrop })
+
+  const startRename = (t) => { if (tierDrag.justDragged()) return; setRenameId(t.id); setRenameVal(t.section) }
+  function commitRename(t) {
+    const val = normalizeSection(renameVal)
+    setRenameId(null)
+    if (!val || val === t.section) return
+    // 改名撞上同场已有区 → 合并（删掉这条，留原有那条）
+    const dup = tiers.find((x) => x.id !== t.id && x.section === val)
+    if (dup && !confirm(`已有区「${val}」，合并（删掉这条 ${t.section}）？`)) return
+    runTier(t.id, async () => {
+      if (dup) { await deleteTier(t.id); return `✓ ${t.section} 已合并进 ${val}` }
+      await patchTier(t.id, { section: val }); return `✓ ${t.section} → ${val}`
+    })
+  }
+
+  const openAddTier = () => setTierForm({ mode: 'add', section: '', tier_name: '', face_price: '' })
+  const openBucketEdit = (bucket) => setTierForm({
+    mode: 'edit', ids: bucket.tiers.map((t) => t.id), section: '',
+    tier_name: bucket.name === '—' ? '' : bucket.name,
+    face_price: bucket.price === '—' ? '' : String(bucket.price),
+  })
+  function saveTierForm() {
+    const form = tierForm
+    if (!form) return
+    if (form.mode === 'add' && !form.section.trim()) {
+      setTierMsg('操作失败：分区必填'); return
+    }
+    const rawPrice = String(form.face_price).trim()
+    if (rawPrice !== '' && (!Number.isFinite(Number(rawPrice)) || Number(rawPrice) <= 0)) {
+      setTierMsg('操作失败：原价必须大于 0'); return
+    }
+    const body = {
+      face_price: rawPrice === '' ? null : Number(rawPrice),
+      tier_name: form.tier_name.trim() || null,
+    }
+    runTier(form.mode === 'add' ? 'add-tier' : 'edit-bucket', async () => {
+      if (form.mode === 'add') {
+        await addTier({ event_id: event.id, section: form.section, ...body })
+        setTierForm(null)
+        return `✓ 已新增 ${form.section}`
+      }
+      await Promise.all(form.ids.map((id) => patchTier(id, body)))
+      setTierForm(null)
+      return `✓ 已修改 ${form.ids.length} 个分区的档位`
+    })
+  }
+
+  // 3b：把「报价里有、档里没有」的区（如 FLOOR）归到某个已有档 → 新增一条别名 tier
+  function assignMissing(section, overIdx) {
+    const target = buildTierBuckets(tiers)[overIdx]
+    if (!target) return
+    runTier(`assign-${section}`, async () => {
+      await addTier({ event_id: event.id, section, face_price: target.price === '—' ? null : target.price, tier_name: target.name === '—' ? null : target.name })
+      return `✓ 已把 ${section} 归到 ${target.name}`
+    })
+  }
 
   useEffect(() => {
     getTiers(event.id).then(setTiers).catch(() => setTiers([]))
@@ -67,6 +192,7 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
     // 漏掉它会让 deleting 永远停在 true —— 下一场的删除按钮一进来就转圈、取消也被 disabled 卡死。
     setConfirming(false); setTyped(''); setDelErr(null); setDeleting(false)
     setEditing(false)   // 切换场次时收起编辑弹窗
+    setEditingTiers(false); setTierForm(null); setRenameId(null)   // 切换场次时退出校对模式
   }, [event.id])
 
   const fx = Number(event.face_fx_to_cny) || 1
@@ -112,9 +238,84 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
       </div>
 
       <div className="card">
-        <div className="row"><h2>票价种类</h2><div className="spacer" /><span className="muted">{tiers.length} 个分区 / {priceGroups.length} 档</span></div>
-        {tiers.length === 0 ? (
+        <div className="row">
+          <h2>票价种类</h2>
+          <div className="spacer" />
+          <span className="muted" style={{ marginRight: 8 }}>{tiers.length} 个分区 / {priceGroups.length} 档</span>
+          <button className="btn sm" onClick={() => { setEditingTiers(!editingTiers); setTierForm(null); setRenameId(null); setTierMsg(null) }}>
+              {editingTiers ? '✓ 完成校对' : '✎ 校对档位'}
+          </button>
+        </div>
+        {editingTiers && (
+          <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+            拖区块到另一档 = 改档；<b>按住 Alt 拖 = 复制</b>到该档（一区多价）；<b>点区块改名</b>（如 F102→102，撞名会问是否合并）；✕ 删。
+          </div>
+        )}
+        {editingTiers && (
+          <>
+            <div className="row" style={{ marginTop: 10 }}>
+              <button className="btn sm primary" onClick={openAddTier}>＋ 新增档位</button>
+            </div>
+            {tierForm?.mode === 'add' && (
+              <div className="face-check" style={{ marginTop: 10 }}>
+                <div className="section-title">新增档位</div>
+                <TierFormFields
+                  form={tierForm}
+                  setForm={setTierForm}
+                  currency={cur}
+                  busy={busyTier != null}
+                  onSave={saveTierForm}
+                  onCancel={() => setTierForm(null)}
+                  showSection />
+              </div>
+            )}
+          </>
+        )}
+        {tierMsg && <div className={`notice ${tierMsg.startsWith('✓') ? 'ok' : 'err'}`} style={{ marginTop: 10 }}>{tierMsg}</div>}
+        {!editingTiers && tiers.length === 0 ? (
           <div className="empty"><div className="big">🎟️</div>还没有原价数据。去顶部「＋ 新建/海报」上传官方海报，自动读出各档原价。</div>
+        ) : editingTiers ? (
+          <div className="tier-edit" {...tierDrag.zoneProps} style={{ marginTop: 10 }}>
+            {buildTierBuckets(tiers).map((bkt, bi) => (
+              <div key={bi} ref={tierDrag.targetRef(bi)}
+                className={`tier-bucket${tierDrag.over === bi && tierDrag.dragging && tierDrag.dragging.fromKey !== bi ? ' drop-target' : ''}`}>
+                <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                  <b>{bkt.price === '—' ? '未定价' : `${bkt.price} ${cur}`}</b>
+                  {cur !== 'CNY' && bkt.price !== '—' && <span> ≈ ¥{Math.round(bkt.price * fx)}</span>}
+                  {bkt.name !== '—' && <span className="badge accent" style={{ marginLeft: 6 }}>{bkt.name}</span>}
+                </div>
+                <div className="row" style={{ gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: 8 }}>
+                  <button className="btn sm" onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => openBucketEdit(bkt)}>✎ 修改档位</button>
+                  {tierForm?.mode === 'edit' && tierForm.ids[0] === bkt.tiers[0]?.id && (
+                    <TierFormFields
+                      form={tierForm}
+                      setForm={setTierForm}
+                      currency={cur}
+                      busy={busyTier != null}
+                      onSave={saveTierForm}
+                      onCancel={() => setTierForm(null)} />
+                  )}
+                </div>
+                <div className="pillrow">
+                  {bkt.tiers.map((t) => (renameId === t.id ? (
+                    <input key={t.id} className="pill-add" style={{ width: 96 }} autoFocus
+                      value={renameVal} onChange={(e) => setRenameVal(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitRename(t) } if (e.key === 'Escape') setRenameId(null) }}
+                      onBlur={() => commitRename(t)} />
+                  ) : (
+                    <span key={t.id} className={`pill${tierDrag.dragging && tierDrag.dragging.id === t.id ? ' dragging' : ''}`}
+                      onPointerDown={(e) => tierDrag.start(e, { id: t.id, section: t.section, fromKey: bi })}
+                      onClick={() => startRename(t)}
+                      title="拖到某档改档（Alt 拖=复制）；点一下改名">
+                      {t.section}{t.provisional ? <em className="wish-row">待核对</em> : null}
+                      <button onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); if (confirm(`删掉 ${t.section}？`)) removeOneTier(t) }}>✕</button>
+                    </span>
+                  )))}
+                </div>
+              </div>
+            ))}
+          </div>
         ) : (
           <div className="table-scroll" style={{ marginTop: 8 }}>
             <table className="grid">
@@ -151,7 +352,6 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
                 {busyTier === 'all' ? <span className="spin" /> : '全部确认无误'}
               </button>
             </div>
-            {tierMsg && <div className={`notice ${tierMsg.startsWith('✓') ? 'ok' : 'err'}`}>{tierMsg}</div>}
             {pending.map((t) => (
               <div key={t.id} className="face-check-row">
                 <div style={{ flex: 1, minWidth: 0 }}>
@@ -206,15 +406,32 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
                     ))}
                   </span>
                 </div>
-                {s.multi_tier ? (
-                  <span className="badge warn">该区有多档票价，请到海报确认页人工核对</span>
-                ) : s.confident ? (
-                  <button className="btn sm" disabled={applying != null} onClick={() => acceptFace(s)}>
-                    {applying === s.section ? <span className="spin" /> : `采纳 ${s.quote_face}`}
-                  </button>
-                ) : (
-                  <span className="badge dim">仅 1 条报价提及，存疑</span>
-                )}
+                <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  {s.multi_tier ? (
+                    <span className="badge warn">该区有多档票价，请到海报确认页人工核对</span>
+                  ) : s.confident ? (
+                    <button className="btn sm" disabled={applying != null} onClick={() => acceptFace(s)}>
+                      {applying === s.section ? <span className="spin" /> : `采纳 ${s.quote_face}`}
+                    </button>
+                  ) : (
+                    <>
+                      <span className="badge dim">仅 1 条报价提及，存疑</span>
+                      <button className="btn sm" disabled={applying != null} onClick={() => acceptFace(s)}>
+                        {applying === s.section ? <span className="spin" /> : `仍采纳 ${s.quote_face}`}
+                      </button>
+                    </>
+                  )}
+                  {/* 3b：报价里有、档里没有的区（如 FLOOR 其实=VIP）→ 人工归到某个已有档 */}
+                  {s.kind === 'missing' && buildTierBuckets(tiers).length > 0 && (
+                    <select className="inp" style={{ maxWidth: 190 }} value="" disabled={busyTier != null}
+                      onChange={(e) => { const i = Number(e.target.value); if (!Number.isNaN(i)) assignMissing(s.section, i) }}>
+                      <option value="">归到某档 ▾</option>
+                      {buildTierBuckets(tiers).map((b, i) => (
+                        <option key={i} value={i}>{b.name !== '—' ? `${b.name} · ` : ''}{b.price === '—' ? '未定价' : `${b.price} ${cur}`}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               </div>
             ))}
           </div>

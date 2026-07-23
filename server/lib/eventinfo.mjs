@@ -16,6 +16,11 @@ export const CURRENCIES = [
   { code: 'EUR', label: '欧元 EUR' },
   { code: 'other', label: '其他' },
 ]
+
+export function isCurrencyCode(value) {
+  return CURRENCIES.some((currency) => currency.code === value)
+}
+
 const FILLABLE = ['tour_name', 'city', 'venue', 'show_dates', 'face_currency']
 
 const isBlank = (v) => v == null || String(v).trim() === ''

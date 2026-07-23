@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react'
-import UploadPage from '../components/UploadPage.jsx'
+import UploadPage, { hintIsShowDate } from '../components/UploadPage.jsx'
 
 const ABORTED = 'ABORTED'
 vi.mock('../api.js', () => ({
@@ -10,8 +10,15 @@ vi.mock('../api.js', () => ({
   parseText: vi.fn(),
   confirmListings: vi.fn(() => Promise.resolve({ inserted: 3 })),
   listUploads: vi.fn(() => Promise.resolve([])),
+  patchUpload: vi.fn(() => Promise.resolve({})),
+  // UploadEditor 的依赖（点缩略图会挂它），只需能安静挂载
+  getUploadListings: vi.fn(() => Promise.resolve([])),
+  getSellers: vi.fn(() => Promise.resolve([])),
+  patchListing: vi.fn(() => Promise.resolve({})),
+  deleteListing: vi.fn(() => Promise.resolve({})),
+  deleteUpload: vi.fn(() => Promise.resolve({})),
 }))
-import { parseImage, confirmListings, listUploads } from '../api.js'
+import { parseImage, confirmListings, listUploads, patchUpload } from '../api.js'
 
 const EV = { id: 1, artist: 'PPW', city: '曼谷', venue: '' }
 const file = (name) => new File(['x'], name, { type: 'image/jpeg' })
@@ -154,5 +161,81 @@ describe('UploadPage 解析中的取消按钮', () => {
     expect(clickSpy).not.toHaveBeenCalled()
 
     await act(async () => { a.rej(abortErr()) })
+  })
+})
+
+describe('hintIsShowDate 演出日误判守卫（纯函数）', () => {
+  it('hint 命中 event.show_dates → true（该守用户选择）', () => {
+    expect(hintIsShowDate('8.21', '8.21,8.22', [])).toBe(true)
+    expect(hintIsShowDate('2026.8.22', '8.21,8.22')).toBe(true)
+  })
+  it('hint 命中解析行的 show_date → true', () => {
+    expect(hintIsShowDate('8.21', '', [{ show_date: '8.21' }])).toBe(true)
+  })
+  it('hint 是普通报价日（非演出日）→ false（照常采用）', () => {
+    expect(hintIsShowDate('8.15', '8.21,8.22', [{ show_date: '8.21' }])).toBe(false)
+  })
+  it('空 hint / 空日期 → false', () => {
+    expect(hintIsShowDate(null, '8.21')).toBe(false)
+    expect(hintIsShowDate('8.21', '')).toBe(false)
+  })
+})
+
+describe('报价日期回填：演出日误判守卫（集成）', () => {
+  const EV_D = { id: 1, artist: 'PPW', show_dates: '8.21,8.22' }
+  it('hint 命中演出日 → 守用户选的上传日期，不采用', async () => {
+    parseImage.mockResolvedValueOnce({ upload_id: 1, rows: [{ section: 'A2', show_date: '8.21', price: 1 }], warnings: [], suggested_seller: 'PPW', quote_date_hint: '8.21' })
+    await act(async () => { render(<UploadPage event={EV_D} hasKey />) })
+    await act(async () => { pickFiles('1.jpg') })
+    await waitFor(() => expect(confirmListings).toHaveBeenCalled())
+    expect(confirmListings.mock.calls[0][0].quote_date).toBe(new Date().toISOString().slice(0, 10))
+  })
+  it('hint 是普通日期（非演出日）→ 采用为报价日期', async () => {
+    parseImage.mockResolvedValueOnce({ upload_id: 1, rows: [{ section: 'A2', show_date: '8.21', price: 1 }], warnings: [], suggested_seller: 'PPW', quote_date_hint: '8.15' })
+    await act(async () => { render(<UploadPage event={EV_D} hasKey />) })
+    await act(async () => { pickFiles('1.jpg') })
+    await waitFor(() => expect(confirmListings).toHaveBeenCalled())
+    expect(confirmListings.mock.calls[0][0].quote_date).toBe(`${new Date().getFullYear()}-08-15`)
+  })
+})
+
+describe('UploadPage 拖拽归类', () => {
+  const UPS = [
+    { id: 10, seller_label: '粉表', quote_date: '2026-07-18', file_url: '/f/10.jpg', listing_count: 3 },
+    { id: 11, seller_label: '蓝表', quote_date: '2026-07-19', file_url: '/f/11.jpg', listing_count: 2 },
+  ]
+  const grp = (s) => document.querySelector(`[data-seller="${s}"]`)
+  // jsdom 里 getBoundingClientRect 恒为 0，给两组喂互不重叠的横向坐标
+  function layout() {
+    grp('粉表').getBoundingClientRect = () => ({ left: 0, right: 200, top: 0, bottom: 100, x: 0, y: 0, width: 200, height: 100 })
+    grp('蓝表').getBoundingClientRect = () => ({ left: 200, right: 400, top: 0, bottom: 100, x: 200, y: 0, width: 200, height: 100 })
+  }
+
+  it('把缩略图从「粉表」拖到「蓝表」→ patchUpload 改 seller_label', async () => {
+    listUploads.mockResolvedValue(UPS)
+    await renderPage()
+    await waitFor(() => expect(grp('粉表')).toBeTruthy())
+    const thumb = grp('粉表').querySelector('.thumb-cell')
+    layout()
+    await act(async () => {
+      fireEvent.pointerDown(thumb, { clientX: 50, clientY: 50 })
+      fireEvent.pointerMove(thumb, { clientX: 300, clientY: 50 })   // 移到「蓝表」组上方
+      fireEvent.pointerUp(thumb)
+    })
+    await waitFor(() => expect(patchUpload).toHaveBeenCalledWith(10, { seller_label: '蓝表', quote_date: '2026-07-18' }))
+  })
+
+  it('回归：只点不拖（tap）→ 打开纠错抽屉，不调 patchUpload', async () => {
+    listUploads.mockResolvedValue(UPS)
+    await renderPage()
+    await waitFor(() => expect(grp('粉表')).toBeTruthy())
+    const thumb = grp('粉表').querySelector('.thumb-cell')
+    await act(async () => {
+      fireEvent.pointerDown(thumb, { clientX: 50, clientY: 50 })
+      fireEvent.pointerUp(thumb)   // 无位移
+      fireEvent.click(thumb)
+    })
+    expect(patchUpload).not.toHaveBeenCalled()
+    expect(screen.getByText('🔧 纠错 / 编辑')).toBeTruthy()
   })
 })

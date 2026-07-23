@@ -52,7 +52,7 @@ export default function App() {
           <div className="brand"><span className="logo">🎫</span> 抢票比价</div>
           <div className="event-select">
             <select className="picker" value={eventId ?? ''} onChange={(e) => setEventId(Number(e.target.value) || null)}>
-              {events.length === 0 && <option value="">还没有演唱会</option>}
+              {!eventId && <option value="">{events.length === 0 ? '还没有演唱会' : '请选择演唱会'}</option>}
               {events.map((e) => (
                 <option key={e.id} value={e.id}>
                   {e.artist}{e.city ? ` · ${e.city}` : ''}{e.show_dates ? ` · ${e.show_dates}` : ''}
@@ -103,8 +103,12 @@ export default function App() {
                 // 手机走隧道每个来回 0.6~5s，所以直接用 DELETE 响应带回的列表，不再 listEvents()
                 const evs = r.events ?? events.filter((e) => e.id !== deletedId)
                 setEvents(evs)
-                // 删的是当前选中场 → 切到剩下的第一场；一场不剩则回空态引导页
-                if (deletedId === eventId) setEventId(evs[0]?.id ?? null)
+                // 删除成功后回到未选场首页，不要静默切到另一场让用户误以为没删掉。
+                if (deletedId === eventId) {
+                  setEventId(null)
+                  setTab('upload')
+                  window.scrollTo?.(0, 0)
+                }
                 setDeletedNote(`已删除「${r.artist}」：${r.deleted.listings} 条报价、${r.deleted.uploads} 张上传、${r.deleted.tiers} 条原价基准。`)
               }} onUpdated={() => reloadEvents()} />
             )}

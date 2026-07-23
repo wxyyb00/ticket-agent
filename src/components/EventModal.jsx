@@ -3,6 +3,7 @@ import { createEvent, parsePoster, confirmTiers, deleteUpload } from '../api.js'
 // 直接用后端那份纯函数（零依赖），避免前后端两套拆分规则漂移
 import { splitSections } from '../../server/lib/normalize.mjs'
 import { FX_DEFAULT, CURRENCIES } from '../../server/lib/eventinfo.mjs'
+import { usePointerDrag } from '../lib/usePointerDrag.js'
 
 // 这几类问题要拦下来问用户（与后端 POSTER_BLOCKING 一致）
 const POSTER_BLOCKING = new Set(['not_poster', 'is_ticket_table', 'artist_mismatch'])
@@ -38,9 +39,25 @@ function bucketsToTiers(buckets) {
   return out
 }
 
+// 把某个区从 fromIdx 档移到 toIdx 档（拖拽改档用）。纯函数，可单测。
+// 单区精确移动：一区多价时按 fromIdx 定位，不会误动另一档里的同名区；目标档已有则不重复。
+export function moveSection(buckets, fromIdx, section, toIdx) {
+  if (fromIdx === toIdx || !buckets[fromIdx] || !buckets[toIdx]) return buckets
+  const next = buckets.map((b, i) => (i === fromIdx ? { ...b, sections: b.sections.filter((s) => s !== section) } : b))
+  if (!next[toIdx].sections.includes(section)) next[toIdx] = { ...next[toIdx], sections: [...next[toIdx].sections, section] }
+  return next
+}
+
+// 把某个区**复制**到 toIdx 档（源档保留）。用于一区多价：某区合法属于两档、模型只识别出一档。
+// 按住 Alt 拖 = 复制（见 onBucketAreaUp）。纯函数，可单测。
+export function copySection(buckets, section, toIdx) {
+  if (!buckets[toIdx] || buckets[toIdx].sections.includes(section)) return buckets
+  return buckets.map((b, i) => (i === toIdx ? { ...b, sections: [...b.sections, section] } : b))
+}
+
 // 新建演唱会 +（可选）上传官方海报解析原价表（按价格分组确认）。
 export default function EventModal({ hasKey, onClose, onCreated }) {
-  const [form, setForm] = useState({ artist: '', tour_name: '', city: '', venue: '', show_dates: '', face_currency: 'CNY', face_fx_to_cny: 1 })
+  const [form, setForm] = useState({ artist: '', tour_name: '', city: '', venue: '', show_dates: '', face_currency: '', face_fx_to_cny: '' })
   const [eventId, setEventId] = useState(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
@@ -60,6 +77,10 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
 
   async function doCreate() {
     if (!form.artist.trim()) { setErr('艺人/团体必填'); return }
+    if (!form.face_currency) { setErr('\u7968\u9762\u5e01\u79cd\u5fc5\u9009'); return }
+    if (!Number.isFinite(Number(form.face_fx_to_cny)) || Number(form.face_fx_to_cny) <= 0) {
+      setErr('\u7968\u9762\u6c47\u7387\u5fc5\u987b\u5927\u4e8e 0'); return
+    }
     setErr(null); setBusy(true)
     try { const ev = await createEvent(form); setEventId(ev.id) }
     catch (e) { setErr(e.message) } finally { setBusy(false) }
@@ -168,6 +189,16 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
     clearSel()
   }
 
+  // ── 拖拽改档：把区 chip 直接拖进目标价格档（复用共享 usePointerDrag）──────
+  // tap-vs-drag 阈值在 hook 里；这里只定义「落到某档」做什么：Alt=复制、否则移动。
+  function onBucketDrop(data, overIdx, e) {
+    if (overIdx === data.fromIdx) return
+    if (e?.altKey) { setBuckets((bs) => copySection(bs, data.section, overIdx)); return }
+    setBuckets((bs) => moveSection(bs, data.fromIdx, data.section, overIdx))
+    setSelected((p) => { const n = new Set(p); n.delete(selKey(data.fromIdx, data.section)); return n })
+  }
+  const drag = usePointerDrag({ onDrop: onBucketDrop })
+
   async function doConfirmTiers() {
     setBusy(true); setErr(null)
     try {
@@ -210,8 +241,9 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
               </div>
               <div className="row" style={{ gap: 12, marginTop: 12, alignItems: 'flex-end' }}>
                 <label className="field" style={{ maxWidth: 150 }}>票面币种
-                  <select className="inp" value={form.face_currency}
+                  <select className="inp" required aria-required="true" value={form.face_currency}
                     onChange={(e) => { const c = e.target.value; setForm({ ...form, face_currency: c, face_fx_to_cny: FX_DEFAULT[c] ?? form.face_fx_to_cny }) }}>
+                    <option value="" disabled>{'\u8bf7\u9009\u62e9\u5e01\u79cd\uff08\u5fc5\u9009\uff09'}</option>
                     {CURRENCIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
                   </select>
                 </label>
@@ -280,7 +312,7 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
               <div className="section-title">确认票价档位（{totalSections} 个区 / {buckets.length} 档）</div>
               <div className="muted" style={{ marginBottom: 12 }}>
                 每档可填<b>票种名</b>(VIP/MG/内场…)+原价+分区。<b>同价但不同票种</b>(如 VIP、MG 都 7900)请分成两档;
-                <b>一个区有多个价位</b>就把它同时放进多档。<b>点区标签可多选</b>再<b>一次性挪到某档</b>。
+                <b>一个区有多个价位</b>就把它同时放进多档。<b>点区标签可多选</b>再一次性挪到某档，或<b>直接把区拖进目标档</b>（<b>按住 Alt 拖 = 复制</b>到该档，用于一区多价）。
                 模型颜色判断可能不准，<b>点左侧海报放大对照色卡</b>校正。
               </div>
               {selected.size > 0 && (
@@ -311,9 +343,10 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
                     <div className="muted" style={{ textAlign: 'center', marginTop: 2 }}>🔍 点击放大看色卡{posterUrls.length > 1 ? `（共 ${posterUrls.length} 张）` : ''}</div>
                   </div>
                 )}
-                <div className="grow">
+                <div className="grow" {...drag.zoneProps}>
                   {buckets.map((b, i) => (
-                    <div className="bucket" key={i}>
+                    <div className={`bucket${drag.over === i && drag.dragging && drag.dragging.fromIdx !== i ? ' drop-target' : ''}`} key={i}
+                      ref={drag.targetRef(i)}>
                       <div>
                         <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>票种名{b.color ? ` · ${b.color}` : ''}</div>
                         <input className="inp" style={{ marginBottom: 6 }} value={b.name || ''}
@@ -331,9 +364,11 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
                         </div>
                         <div className="pillrow">
                           {b.sections.map((s) => (
-                            <span className={`pill${selected.has(selKey(i, s)) ? ' sel' : ''}`} key={s}
-                              onClick={() => toggleSel(i, s)} title="点击选中，再到上方选目标档位">
-                              {s}<button onClick={(e) => { e.stopPropagation(); removeSection(i, s) }}>✕</button>
+                            <span className={`pill${selected.has(selKey(i, s)) ? ' sel' : ''}${drag.dragging && drag.dragging.fromIdx === i && drag.dragging.section === s ? ' dragging' : ''}`} key={s}
+                              onPointerDown={(e) => drag.start(e, { fromIdx: i, section: s })}
+                              onClick={() => { if (drag.justDragged()) return; toggleSel(i, s) }}
+                              title="拖到某档改档；点一下选中">
+                              {s}<button onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); removeSection(i, s) }}>✕</button>
                             </span>
                           ))}
                           <ChipAdder onAdd={(v) => addSection(i, v)} />

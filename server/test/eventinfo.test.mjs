@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { computeEventInfoFill, FX_DEFAULT } from '../lib/eventinfo.mjs'
+import { computeEventInfoFill, FX_DEFAULT, isCurrencyCode } from '../lib/eventinfo.mjs'
 
 describe('computeEventInfoFill 海报补全空白基本信息', () => {
   it('只填空白列，不覆盖用户已填', () => {
@@ -47,5 +47,14 @@ describe('FX_DEFAULT 票面币种默认汇率', () => {
     }
     expect(FX_DEFAULT.CNY).toBe(1)
     expect(FX_DEFAULT.HKD).toBeGreaterThan(0)
+  })
+})
+
+describe('isCurrencyCode', () => {
+  it('accepts only codes from the currency single source of truth', () => {
+    expect(isCurrencyCode('THB')).toBe(true)
+    expect(isCurrencyCode('other')).toBe(true)
+    expect(isCurrencyCode('')).toBe(false)
+    expect(isCurrencyCode('RMB')).toBe(false)
   })
 })

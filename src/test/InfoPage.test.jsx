@@ -12,10 +12,11 @@ vi.mock('../api.js', () => ({
   reviewTiers: vi.fn(() => Promise.resolve({ confirmed: 1 })),
   patchTier: vi.fn(() => Promise.resolve({})),
   deleteTier: vi.fn(() => Promise.resolve({ ok: true })),
+  addTier: vi.fn(() => Promise.resolve({ inserted: 1 })),
   deleteEvent: vi.fn(() => Promise.resolve({ artist: 'PPW', deleted: { listings: 1, uploads: 2, tiers: 3 }, events: [] })),
   updateEvent: vi.fn((id, body) => Promise.resolve({ id, ...body })),
 }))
-import { deleteEvent, getFaceCheck, applyFaceFix, getTiers, reviewTiers, patchTier, deleteTier, updateEvent } from '../api.js'
+import { deleteEvent, getFaceCheck, applyFaceFix, getTiers, reviewTiers, patchTier, deleteTier, addTier, updateEvent } from '../api.js'
 
 const EV = (over = {}) => ({
   id: 1, artist: 'PPW', tour_name: '', city: '曼谷', venue: '', show_dates: '',
@@ -187,11 +188,12 @@ describe('InfoPage 报价截图校对（原价互校）', () => {
     expect(applyFaceFix).toHaveBeenCalledWith(1, [{ section: 'A4', face_price: 6500 }])
   })
 
-  it('孤证不给采纳按钮，标存疑', async () => {
+  it('孤证保留存疑提醒，但允许用户人工采纳', async () => {
     getFaceCheck.mockResolvedValueOnce({ suggestions: [SUG({ votes: 1, total: 1, confident: false })] })
     await renderInfo({ event: EV() })
     expect(screen.getByText(/存疑/)).toBeTruthy()
-    expect(screen.queryByText('采纳 6500')).toBeNull()
+    await act(async () => { fireEvent.click(screen.getByText('仍采纳 6500')) })
+    expect(applyFaceFix).toHaveBeenCalledWith(1, [{ section: 'A4', face_price: 6500 }])
   })
 
   it('一区多价标人工核对，不给一键采纳', async () => {
@@ -245,5 +247,129 @@ describe('InfoPage 待核对原价（报价截图自动 seed）', () => {
     await renderInfo({ event: EV() })
     await act(async () => { fireEvent.click(screen.getByText('✕ 删')) })
     expect(deleteTier).toHaveBeenCalledWith(11)
+  })
+
+  // 回归：真实白屏 bug —— 多个待核对档时确认其中一个，块不卸载，会去渲染 {tierMsg}。
+  // 若 fn 返回的是 patchTier 的响应对象（非字符串），渲染对象即崩溃白屏。
+  // 用两个档触发（单档确认后块卸载，object 永不渲染，测不出来）。
+  it('回归：多个待核对时逐个确认不白屏，且提示是字符串', async () => {
+    getTiers.mockResolvedValueOnce([TIER({ id: 11, section: 'A1' }), TIER({ id: 12, section: 'A2' })])
+    getTiers.mockResolvedValueOnce([TIER({ id: 11, section: 'A1', provisional: 0 }), TIER({ id: 12, section: 'A2' })])
+    await renderInfo({ event: EV() })
+    expect(screen.getAllByText('✓ 确认').length).toBe(2)
+    await act(async () => { fireEvent.click(screen.getAllByText('✓ 确认')[0]) })
+    // 没白屏：A2 的待核对块仍在，且提示是字符串（不是被当作 React child 的对象）
+    expect(screen.getByText(/待核对原价/)).toBeTruthy()
+    expect(screen.getByText('✓ A1 原价已确认')).toBeTruthy()
+  })
+})
+
+describe('InfoPage 校对档位（feat-024：3a 拖拽/改名/删，3b 归到某档）', () => {
+  // A1(VIP 2480) / F102(无票种 2480，错标副本) / B1(A Reserve 1980)
+  // buildTierBuckets 顺序：VIP(2480)=idx0、—(2480 F102)=idx1、A Reserve(1980)=idx2
+  const T2 = [
+    { id: 21, section: 'A1', face_price: 2480, tier_name: 'VIP', provisional: 0 },
+    { id: 22, section: 'F102', face_price: 2480, tier_name: null, provisional: 0 },
+    { id: 23, section: 'B1', face_price: 1980, tier_name: 'A Reserve', provisional: 0 },
+  ]
+  beforeEach(() => { getTiers.mockResolvedValue(T2) })
+
+  const enterEdit = async () => { await act(async () => { fireEvent.click(screen.getByText('✎ 校对档位')) }) }
+  const tbuckets = () => [...document.querySelectorAll('.tier-bucket')]
+  const tpills = () => [...document.querySelectorAll('.tier-edit .pill')]
+  const tpill = (name) => tpills().find((p) => p.textContent.replace('✕', '').replace('待核对', '').trim() === name)
+  function layoutT() {
+    tbuckets().forEach((el, i) => {
+      el.getBoundingClientRect = () => ({ left: i * 200, right: i * 200 + 200, top: 0, bottom: 100, x: i * 200, y: 0, width: 200, height: 100 })
+    })
+  }
+
+  it('拖 F102 到 VIP 档 → patchTier 改 face_price + tier_name', async () => {
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    const container = document.querySelector('.tier-edit')
+    layoutT()
+    fireEvent.pointerDown(tpill('F102'), { clientX: 250, clientY: 50 })   // idx1
+    fireEvent.pointerMove(container, { clientX: 50, clientY: 50 })         // idx0 = VIP
+    fireEvent.pointerUp(container)
+    await waitFor(() => expect(patchTier).toHaveBeenCalledWith(22, { face_price: 2480, tier_name: 'VIP' }))
+  })
+
+  it('按住 Alt 拖 F102 到 VIP 档 → addTier 复制一条（不改原行）', async () => {
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    const container = document.querySelector('.tier-edit')
+    layoutT()
+    fireEvent.pointerDown(tpill('F102'), { clientX: 250, clientY: 50 })
+    fireEvent.pointerMove(container, { clientX: 50, clientY: 50 })
+    fireEvent.pointerUp(container, { altKey: true })
+    await waitFor(() => expect(addTier).toHaveBeenCalledWith({ event_id: 1, section: 'F102', face_price: 2480, tier_name: 'VIP' }))
+    expect(patchTier).not.toHaveBeenCalled()
+  })
+
+  it('点区块改名 F102→102 → patchTier(section)', async () => {
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    await act(async () => { fireEvent.click(tpill('F102')) })
+    const input = document.querySelector('.tier-edit input')
+    fireEvent.change(input, { target: { value: '102' } })
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }) })
+    await waitFor(() => expect(patchTier).toHaveBeenCalledWith(22, { section: '102' }))
+  })
+
+  it('改名撞已有区 A1 → 确认后合并（deleteTier 掉这条）', async () => {
+    window.confirm = vi.fn(() => true)
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    await act(async () => { fireEvent.click(tpill('F102')) })
+    const input = document.querySelector('.tier-edit input')
+    fireEvent.change(input, { target: { value: 'A1' } })
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }) })
+    expect(window.confirm).toHaveBeenCalled()
+    await waitFor(() => expect(deleteTier).toHaveBeenCalledWith(22))
+    expect(patchTier).not.toHaveBeenCalled()
+  })
+
+  it('✕ 删区块 → 确认后 deleteTier', async () => {
+    window.confirm = vi.fn(() => true)
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    await act(async () => { fireEvent.click(tpill('F102').querySelector('button')) })
+    await waitFor(() => expect(deleteTier).toHaveBeenCalledWith(22))
+  })
+
+  it('3b 校对块「归到某档」→ addTier 把缺失区归到选中档', async () => {
+    getFaceCheck.mockResolvedValueOnce({ suggestions: [{ section: 'FLOOR', kind: 'missing', votes: 1, quote_face: 2480, total: 1, confident: false, evidence: [] }] })
+      .mockResolvedValueOnce({ suggestions: [] })
+    await renderInfo({ event: EV() })
+    const select = screen.getByRole('combobox')   // 归到某档（此页唯一下拉）
+    await act(async () => { fireEvent.change(select, { target: { value: '0' } }) })   // idx0 = VIP 2480
+    await waitFor(() => expect(addTier).toHaveBeenCalledWith({ event_id: 1, section: 'FLOOR', face_price: 2480, tier_name: 'VIP' }))
+  })
+
+  it('新增档位 → addTier 写入分区、票种名和原价', async () => {
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    fireEvent.click(screen.getByText('＋ 新增档位'))
+    fireEvent.change(screen.getByLabelText('分区 *'), { target: { value: 'C1,C2' } })
+    fireEvent.change(screen.getByLabelText('票种名'), { target: { value: 'B Reserve' } })
+    fireEvent.change(screen.getByLabelText(/原价/), { target: { value: '1280' } })
+    await act(async () => { fireEvent.click(screen.getByText('保存新增')) })
+    await waitFor(() => expect(addTier).toHaveBeenCalledWith({ event_id: 1, section: 'C1,C2', face_price: 1280, tier_name: 'B Reserve' }))
+  })
+
+  it('修改现有档位 → 该档所有分区统一更新票种名和原价', async () => {
+    const vip2 = { id: 24, section: 'A2', face_price: 2480, tier_name: 'VIP', provisional: 0 }
+    getTiers.mockResolvedValueOnce([...T2, vip2])
+    await renderInfo({ event: EV() })
+    await enterEdit()
+    fireEvent.click(screen.getAllByText('✎ 修改档位')[0])
+    expect(screen.getByLabelText('票种名').closest('.tier-bucket')).toBe(tbuckets()[0])
+    fireEvent.change(screen.getByLabelText('票种名'), { target: { value: 'VVIP' } })
+    fireEvent.change(screen.getByLabelText(/原价/), { target: { value: '2680' } })
+    await act(async () => { fireEvent.click(screen.getByText('保存修改')) })
+    await waitFor(() => expect(patchTier).toHaveBeenCalledTimes(2))
+    expect(patchTier).toHaveBeenCalledWith(21, { face_price: 2680, tier_name: 'VVIP' })
+    expect(patchTier).toHaveBeenCalledWith(24, { face_price: 2680, tier_name: 'VVIP' })
   })
 })

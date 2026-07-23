@@ -57,6 +57,8 @@ export const reviewTiers = (event_id) =>
 export const patchTier = (id, body) =>
   jsonFetch(`/api/event-tiers/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 export const deleteTier = (id) => jsonFetch(`/api/event-tiers/${id}`, { method: 'DELETE' })
+export const addTier = (body) =>
+  jsonFetch('/api/event-tiers', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 export const getEventPosters = (eventId) => jsonFetch(`/api/event-posters?event_id=${eventId}`)
 
 // 该 event 已有的表名列表（下拉选择用，挡脏表名）

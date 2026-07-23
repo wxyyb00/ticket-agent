@@ -3,6 +3,7 @@
 // 思路:聚合报价里各区出现的原价,和 event_tiers 比对;不一致/缺失时生成**采纳建议**,
 // 人工确认后才写库(涉钱 human-in-loop,绝不静默自动改)。
 // 注意:报价里的原价和 tiers 的 face 都是**当地币种**(THB/KRW…),可直接比。
+import { normalizeSection, reliableFacePrice } from './normalize.mjs'
 
 // 众数:出现次数最多的值;并列时取值较小的(保守,黄牛更可能把原价抄高)。
 function mode(values) {
@@ -26,16 +27,19 @@ function mode(values) {
 export function compareFaces(listings, tiers) {
   const tierFaces = new Map() // section → [face…](可多档)
   for (const t of tiers || []) {
-    if (t.section == null) continue
-    if (!tierFaces.has(t.section)) tierFaces.set(t.section, [])
-    if (t.face_price != null) tierFaces.get(t.section).push(Number(t.face_price))
+    const section = normalizeSection(t.section)
+    if (section == null) continue
+    if (!tierFaces.has(section)) tierFaces.set(section, [])
+    if (t.face_price != null) tierFaces.get(section).push(Number(t.face_price))
   }
 
   const bySection = new Map()
   for (const l of listings || []) {
-    if (l.face_price == null || l.section == null) continue
-    if (!bySection.has(l.section)) bySection.set(l.section, [])
-    bySection.get(l.section).push(l)
+    const section = normalizeSection(l.section)
+    const face = reliableFacePrice(l)
+    if (face == null || section == null) continue
+    if (!bySection.has(section)) bySection.set(section, [])
+    bySection.get(section).push({ ...l, face_price: face })
   }
 
   const out = []

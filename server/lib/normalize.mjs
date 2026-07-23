@@ -26,13 +26,13 @@ export function toNumber(raw) {
 export function normalizeSection(raw) {
   const s = String(raw ?? '').trim().replace(/\s+/g, '')
   if (s === '') return null
-  // 纯字母数字代码 → 统一大写
-  if (/^[A-Za-z]+\d*$/.test(s)) return s.toUpperCase()
+  // 纯字母数字代码 → 统一大写（纯数字区号也算代码，如 202）。
+  if (/^(?:[A-Za-z]+\d*|\d+)$/.test(s)) return s.toUpperCase()
   // 区代码的中文量词后缀 → 剥掉："A1区"/"A1區" → "A1"。
   // 模型对同一个区会时而写 "A1" 时而写 "A1区"（同一场 PPW 里两种写法并存），
   // 而 attachFace 查 event_tiers 是**精确匹配**，带后缀的那些查不到原价 → 加价倍数整列空掉。
   // 只在剥掉后仍是纯代码时才剥，"内场1区"/"山顶区" 这类本身就是中文区名的保持原样。
-  const bare = s.match(/^([A-Za-z]+\d*)\s*[区區]$/)
+  const bare = s.match(/^((?:[A-Za-z]+\d*|\d+))\s*[区區]$/)
   if (bare) return bare[1].toUpperCase()
   return s
 }
@@ -166,6 +166,28 @@ export function parsePrice(raw) {
   return m ? Number(m[1]) : null
 }
 
+// 模型偶尔会把表里唯一的人民币售价复制到 price 和 face_price 两个字段。
+// 若两者相同且逐字溯源里没有明确的「原价/票面」证据，宁可丢掉可选的原价，
+// 也不能让人民币售价冒充当地币种票面价，污染加价倍数和原价互校。
+const FACE_PRICE_EVIDENCE = /原价|票面|面值|face\s*(?:price|value)/i
+
+export function reliableFacePrice(raw) {
+  const face = parsePrice(raw?.face_price ?? raw?.票面 ?? raw?.票价)
+  if (face == null) return null
+  const price = parsePrice(raw?.price ?? raw?.售价 ?? raw?.金额)
+  if (price == null || face !== price) return face
+  const evidence = [raw?.source_excerpt, raw?.note, raw?.备注, raw?.描述]
+    .filter(Boolean).join(' ')
+  return FACE_PRICE_EVIDENCE.test(evidence) ? face : null
+}
+
+// 给模型原始输出使用：确认页出现前先去掉可疑 face_price。
+export function sanitizeListingFacePrice(raw) {
+  const face = reliableFacePrice(raw)
+  if (face === raw?.face_price) return raw
+  return { ...raw, face_price: face }
+}
+
 function isSold(raw) {
   return /sold|已出|已售|售罄|下架/i.test(String(raw ?? ''))
 }
@@ -186,7 +208,7 @@ export function normalizeListing(raw) {
     seat_no: raw.seat_no ?? null,
     quantity: raw.quantity != null ? toNumber(raw.quantity) : null,
     price: parsePrice(priceRaw),
-    face_price: parsePrice(raw.face_price ?? raw.票面 ?? raw.票价),
+    face_price: reliableFacePrice(raw),
     currency: 'CNY',
     status: sold ? 'sold' : 'available',
     note: raw.note ?? raw.备注 ?? raw.描述 ?? null,

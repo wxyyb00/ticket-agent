@@ -1,8 +1,10 @@
 import { useEffect, useState, useRef } from 'react'
-import { parseImage, parseText, confirmListings, listUploads, ABORTED } from '../api.js'
+import { parseImage, parseText, confirmListings, listUploads, patchUpload, ABORTED } from '../api.js'
 import SourceThumb from './SourceThumb.jsx'
 import UploadEditor from './UploadEditor.jsx'
 import { isNearDuplicate } from '../../server/lib/track.mjs'
+import { normalizeDate } from '../../server/lib/normalize.mjs'
+import { usePointerDrag } from '../lib/usePointerDrag.js'
 
 const today = () => new Date().toISOString().slice(0, 10)
 const YEAR = new Date().getFullYear()
@@ -16,6 +18,18 @@ function hintToISO(h) {
   m = String(h).match(/(\d{1,2})[.\-/](\d{1,2})/)
   if (m) return `${YEAR}-${p(m[1])}-${p(m[2])}`
   return null
+}
+
+// 模型有时把**演唱会演出日**误当成报价日回填。若 hint 命中该场的演出日期
+// （event.show_dates 或解析行里的 show_date），就别用它、守用户选的上传日期。
+// 按「月.日」比较，规避年份/写法差异。纯函数，可单测。
+export function hintIsShowDate(hint, showDates, rows = []) {
+  const h = normalizeDate(hint)
+  if (!h) return false
+  const set = new Set()
+  for (const d of String(showDates || '').split(/[,，、;；\s]+/)) { const n = normalizeDate(d); if (n) set.add(n) }
+  for (const r of rows || []) { const n = normalizeDate(r?.show_date); if (n) set.add(n) }
+  return set.has(h)
 }
 
 // 上传一批黄牛报价：截图/文本 → 解析 → **自动入库** → 下方按来源归行显示；点缩略图纠错。
@@ -45,8 +59,11 @@ export default function UploadPage({ event, hasKey }) {
   // 把一次解析结果入库，返回 { inserted, seeded }（日期 hint 逐张生效）；不设 notice / 不 loadUploads，交调用方。
   // seeded = 后端从这批报价截图自动建立的「待核对」原价档数（去概览页确认）。
   async function importParsed(r) {
-    const eff = hintToISO(r.quote_date_hint) || quoteDate
-    if (hintToISO(r.quote_date_hint)) setQuoteDate(eff)
+    // 只在 hint 是真·报价日（不是演出日误判）时才采用它覆盖用户选择
+    const hintISO = hintToISO(r.quote_date_hint)
+    const useHint = hintISO && !hintIsShowDate(r.quote_date_hint, event.show_dates, r.rows)
+    const eff = useHint ? hintISO : quoteDate
+    if (useHint) setQuoteDate(eff)
     const rows = r.rows.map((x) => ({ ...x, row: x.row_label }))
     const res = await confirmListings({
       upload_id: r.upload_id, event_id: event.id, rows,
@@ -104,6 +121,21 @@ export default function UploadPage({ event, hasKey }) {
     cancelRef.current = true
     abortRef.current?.abort()
   }
+
+  // ── 拖拽归类：缩略图拖到另一已有来源分组 → patchUpload 改 seller_label（复用共享 usePointerDrag）──
+  // 只在已有精确分组间移动；tap-vs-drag 阈值在 hook 里。落库走现成 patchUpload（级联重算指纹）。
+  async function onGroupDrop(u, overSeller) {
+    const curKey = u.seller_label || '未命名来源'
+    if (overSeller === curKey) return
+    const targetLabel = overSeller === '未命名来源' ? null : overSeller
+    try {
+      await patchUpload(u.id, { seller_label: targetLabel, quote_date: u.quote_date })
+      await loadUploads()
+    } catch (e) { setErr(e.message) }
+  }
+  const thumbDrag = usePointerDrag({ onDrop: onGroupDrop })
+  // 点缩略图进纠错（拖拽后抑制这次点击）
+  const openEditor = (u) => { if (thumbDrag.justDragged()) return; setEditing(u) }
 
   async function handleText() {
     if (!text.trim()) return
@@ -236,7 +268,7 @@ export default function UploadPage({ event, hasKey }) {
       </div>
 
       {/* 已上传的表格（按来源归行） */}
-      <div className="card">
+      <div className="card" {...thumbDrag.zoneProps}>
         <div className="row"><h2>已上传的表格</h2><div className="spacer" /><span className="muted">{uploads.length} 张 · 点缩略图查看/纠错</span></div>
         {nearDups.length > 0 && (
           <div className="notice warn" style={{ marginTop: 10 }}>
@@ -248,13 +280,16 @@ export default function UploadPage({ event, hasKey }) {
           <div className="empty"><div className="big">🧾</div>还没有上传。传一张黄牛报价表试试。</div>
         ) : (
           Object.entries(groups).map(([seller, list]) => (
-            <div key={seller} style={{ marginTop: 14 }}>
-              <div className="section-title" style={{ marginBottom: 8 }}>{seller} <span className="muted">· {list.length} 次上传</span></div>
+            <div key={seller} data-seller={seller} ref={thumbDrag.targetRef(seller)}
+              className={thumbDrag.over === seller && thumbDrag.dragging && (thumbDrag.dragging.seller_label || '未命名来源') !== seller ? 'drop-target-group' : ''}
+              style={{ marginTop: 14 }}>
+              <div className="section-title" style={{ marginBottom: 8 }}>{seller} <span className="muted">· {list.length} 次上传（拖动缩略图可改归属）</span></div>
               <div className="thumb-row">
                 {list.map((u) => (
-                  <div key={u.id} className="thumb-cell" onClick={() => setEditing(u)}>
-                    <SourceThumb fileUrl={u.file_url} width={140} height={92} onClick={() => setEditing(u)}
-                      fallbackText={u.raw_text} title="点击查看/纠错" />
+                  <div key={u.id} className={`thumb-cell${thumbDrag.dragging && thumbDrag.dragging.id === u.id ? ' dragging' : ''}`}
+                    onPointerDown={(e) => thumbDrag.start(e, u)} onClick={() => openEditor(u)}>
+                    <SourceThumb fileUrl={u.file_url} width={140} height={92} onClick={() => openEditor(u)}
+                      fallbackText={u.raw_text} title="点击查看/纠错；拖到别的来源改归属" />
                     <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{u.quote_date || u.created_at?.slice(0, 10)} · {u.listing_count} 条</div>
                   </div>
                 ))}

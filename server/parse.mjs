@@ -4,6 +4,7 @@
 //    截断成半张；实测「紧凑 JSON + 去掉 always-null 的 bbox」把同一张表从 19 行救到 31 行且不再截断。
 //    海报解析(POSTER_SYSTEM)行少、仍保留 source_excerpt 溯源；bbox 本就因 qwen 定位不准早已弃用。
 import { chat, config } from './llm.mjs'
+import { sanitizeListingFacePrice } from './lib/normalize.mjs'
 
 // qwen-vl 是否支持 response_format=json_object 未知；首次因它报错就关掉，避免每张图都白试一次。
 let jsonModeSupported = true
@@ -45,6 +46,9 @@ const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会
 - source_excerpt 必须是原文真实存在的片段，供用户溯源核对，绝不能杜撰。
 - **不要输出 source_bbox 字段**：图片表格逐行定位本就不准，省掉它把输出长度让给多放几行（溯源靠 source_excerpt 高亮即可）。
 - 数字只保留数值，去掉货币符号/逗号。
+- **只有一个金额列/一个可见金额时，它是人民币售价 price，face_price 必须填 null**。
+  只有表头或该行明确写了独立的「原价/票面/面值/face price」列或标签，才能填写 face_price。
+  绝不能把同一个可见金额复制到 price 和 face_price 两个字段里。
 - **doc_type 不是 ticket_table 时，listings 必须返回空数组 []**，不要硬凑。判断错了让用户传错图入库，
   比少抽几行严重得多。`
 
@@ -158,7 +162,7 @@ export async function parseListings({ imageDataUrl, text, eventContext = '' }) {
     seller_label: r.value.seller_label ?? null,
     header_color: r.value.header_color ?? null,
     quote_date: r.value.quote_date ?? null,
-    listings: r.value.listings,
+    listings: r.value.listings.map(sanitizeListingFacePrice),
     partial: r.partial,   // true=截断救回、可能不全 → index.mjs 转成非阻塞警告
   }
 }

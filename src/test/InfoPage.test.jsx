@@ -72,6 +72,15 @@ describe('InfoPage 编辑基本信息', () => {
   })
 })
 
+describe('InfoPage 官方海报补传入口', () => {
+  it('座位图区域提供补传按钮并回调当前场次', async () => {
+    const onAddPoster = vi.fn()
+    await renderInfo({ event: EV(), onDeleted: vi.fn(), onUpdated: vi.fn(), onAddPoster })
+    fireEvent.click(screen.getByRole('button', { name: '＋补传官方海报' }))
+    expect(onAddPoster).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('InfoPage 删除整场：确认门槛', () => {
   it('如实列出删除影响面（别让用户不知道自己在删什么）', async () => {
     await renderInfo({ event: EV() })

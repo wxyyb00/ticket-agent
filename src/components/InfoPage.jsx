@@ -46,7 +46,7 @@ function TierFormFields({ form, setForm, currency, busy, onSave, onCancel, showS
 }
 
 // 演唱会概览：基本信息 + 票价种类(票种名/颜色/原价/分区) + 座位图海报(可放大) + 删除整场。
-export default function InfoPage({ event, onDeleted, onUpdated }) {
+export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
   const [editing, setEditing] = useState(false)
   const [tiers, setTiers] = useState([])
   const [posters, setPosters] = useState([])
@@ -439,9 +439,9 @@ export default function InfoPage({ event, onDeleted, onUpdated }) {
       </div>
 
       <div className="card">
-        <div className="row"><h2>座位图 / 官方海报</h2><div className="spacer" /><span className="muted">{posters.length} 张</span></div>
+        <div className="row"><h2>座位图 / 官方海报</h2><div className="spacer" /><span className="muted">{posters.length} 张</span><button className='btn sm' onClick={onAddPoster}>＋补传官方海报</button></div>
         {posters.length === 0 ? (
-          <div className="empty"><div className="big">🗺️</div>还没有海报。去「＋ 新建/海报」上传官方购票海报即可在这里查看座位图。</div>
+          <div className="empty"><div className="big">🗺️</div>还没有海报。点击右上角「＋补传官方海报」即可上传官方购票海报。</div>
         ) : (
           <div className="thumb-row" style={{ marginTop: 8 }}>
             {posters.map((p) => (

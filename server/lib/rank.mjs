@@ -20,14 +20,34 @@ function sameSection(a, b) {
 
 // 单个 tier 是否被某挂单满足。
 export function matchTier(listing, tier) {
+  const randomTier = listing.section_scope === 'face_tier_random'
   if (tier.section_type && listing.section_type !== tier.section_type) return false
-  if (tier.section && !sameSection(listing.section, tier.section)) return false
+  if (tier.section) {
+    const sections = randomTier ? (listing.section_candidates || []) : [listing.section]
+    if (!sections.some((section) => sameSection(section, tier.section))) return false
+  }
   if (tier.row_max != null) {
     // "前 row_max 排"：用排名次估计筛。名次未知（字母排映射不出）则保守判为不满足。
     if (listing.row_rank == null) return false
     if (listing.row_rank > tier.row_max) return false
   }
   return true
+}
+
+// 给「按票面档随机」报价补候选区。只按同一活动已确认的 event_tiers + face_price
+// 推导，不复制挂单、不虚构确定区；无匹配票面档时候选保持空数组，排名不会误命中。
+export function attachTierCandidates(listings, eventTiers) {
+  const byFace = new Map()
+  for (const tier of eventTiers || []) {
+    if (tier.face_price == null || !tier.section) continue
+    const key = Number(tier.face_price)
+    if (!byFace.has(key)) byFace.set(key, [])
+    const sections = byFace.get(key)
+    if (!sections.some((s) => sameSection(s, tier.section))) sections.push(tier.section)
+  }
+  return (listings || []).map((listing) => listing.section_scope === 'face_tier_random'
+    ? { ...listing, section_candidates: byFace.get(Number(listing.face_price)) || [] }
+    : listing)
 }
 
 // 返回挂单匹配到的最高优先级 tier 的下标；匹配不上返回 -1。

@@ -70,7 +70,7 @@ function PositionCard({ p, onUnwatch, onOpenSrc }) {
   return (
     <div className="card">
       <div className="row">
-        <h2 style={{ fontSize: 16 }}>{p.meta.section} {p.meta.row_label ? `${p.meta.row_label}排` : ''}{p.meta.note ? ` · ${p.meta.note}` : ''}</h2>
+        <h2 style={{ fontSize: 16 }}>{p.meta.section_scope === 'face_tier_random' ? `票面档随机（${p.meta.face_price}档）` : p.meta.section} {p.meta.row_label ? `${p.meta.row_label}排` : ''}{p.meta.note ? ` · ${p.meta.note}` : ''}</h2>
         {p.meta.show_date && <span className="badge dim">{p.meta.show_date}</span>}
         {current
           ? <span className="badge good">当前可买最低 ¥{current.price}</span>

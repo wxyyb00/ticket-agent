@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { extractJson, salvageJson } from '../parse.mjs'
+import { extractJson, salvageJson, finalizeParsedListings } from '../parse.mjs'
 
 describe('extractJson', () => {
   it('直出 JSON', () => {
@@ -72,5 +72,20 @@ describe('salvageJson 大表截断救援', () => {
 
   it('纯废话 → value:null', () => {
     expect(salvageJson('抱歉我看不清').value).toBe(null)
+  })
+})
+
+describe('finalizeParsedListings sanity 字段接线', () => {
+  it('透传类型、艺人、城市、场馆，并保留缺字段为 null', () => {
+    const out = finalizeParsedListings({
+      doc_type: 'ticket_table', artist_hint: 'GMMTV', city_hint: '澳门', venue_hint: '银河综艺馆',
+      listings: [{ section: 'A2', price: 1600 }],
+    })
+    expect(out).toMatchObject({
+      doc_type: 'ticket_table', artist_hint: 'GMMTV', city_hint: '澳门', venue_hint: '银河综艺馆', partial: false,
+    })
+    expect(finalizeParsedListings({ listings: [] })).toMatchObject({
+      doc_type: null, artist_hint: null, city_hint: null, venue_hint: null,
+    })
   })
 })

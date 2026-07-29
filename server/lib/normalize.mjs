@@ -37,6 +37,16 @@ export function normalizeSection(raw) {
   return s
 }
 
+export const SECTION_SCOPE_EXACT = 'exact'
+export const SECTION_SCOPE_FACE_TIER_RANDOM = 'face_tier_random'
+
+// 报价表的「区域 N/A / 随机」不是缺数据，而是该票面档覆盖的所有区随机出票。
+// 只认明确白名单，避免把普通的空 section 擅自解释成随机档。
+export function isRandomSection(raw) {
+  const s = String(raw ?? '').trim().replace(/\s+/g, '').toUpperCase()
+  return /^(?:N\/?A|RANDOM|随机|任意区|随机区)$/.test(s)
+}
+
 // ── 复合 section 拆分 ──────────────────────────────────────────────
 // 模型经常把一个票种覆盖的多个区塞进一个 section 字段（加了 tier_name 之后尤其明显，
 // 因为输出单位从"一个区"变成了"一个票种"）。实测两个模型都会：
@@ -151,7 +161,8 @@ export function normalizeDate(raw) {
 // 用于「关注」与聚合追踪。前后端必须用同一套归一，故放这里统一导出。
 export function positionKey(l) {
   const norm = (v) => String(v ?? '').trim().toUpperCase().replace(/\s+/g, '')
-  return [norm(l.show_date), norm(l.section), norm(l.row_label)].join('|')
+  const position = l.section_scope === SECTION_SCOPE_FACE_TIER_RANDOM ? `FACE:${norm(l.face_price)}` : norm(l.section)
+  return [norm(l.show_date), position, norm(l.row_label)].join('|')
 }
 
 // 价格：¥4200 / 4200元 / 4.2k / 4,200 → 数字。"sold/已出/已售" → null（状态另判）。
@@ -192,10 +203,27 @@ function isSold(raw) {
   return /sold|已出|已售|售罄|下架/i.test(String(raw ?? ''))
 }
 
+// 部分黄牛表把楼层写在“区域”列，把真正的区和排写在“位置”列：
+//   section=1F, row=C2区1排 → section=C2, row=1排
+// 只在两侧都明确命中时纠偏；普通 1F + AH 不猜，避免误改正常数据。
+export function repairFloorSection(rawSection, rawRow) {
+  const floor = String(rawSection ?? '').trim().replace(/\s+/g, '')
+  if (!/^(?:\d+F|FLOOR|\d+楼|\d+層)$/i.test(floor)) return { section: rawSection ?? null, row_label: rawRow ?? null, floor: null }
+  const text = String(rawRow ?? '').trim()
+  const m = text.match(/^([A-Za-z]{1,3}\d{0,2})\s*[区區]\s*(\d+)\s*排$/i)
+  if (!m) return { section: rawSection ?? null, row_label: rawRow ?? null, floor: null }
+  return { section: m[1].toUpperCase(), row_label: `${m[2]}排`, floor }
+}
+
 // 把一条原始/半结构化 listing 归一化为标准字段（不改动溯源字段）。
 export function normalizeListing(raw) {
-  const rowLabel = (raw.row_label ?? raw.row ?? raw.row_range ?? '') || null
-  const section = normalizeSection(raw.section)
+  const repaired = repairFloorSection(raw.section, raw.row_label ?? raw.row ?? raw.row_range)
+  const rowLabel = (repaired.row_label ?? '') || null
+  const randomBySection = isRandomSection(raw.section)
+  const sectionScope = raw.section_scope === SECTION_SCOPE_FACE_TIER_RANDOM || randomBySection
+    ? SECTION_SCOPE_FACE_TIER_RANDOM
+    : SECTION_SCOPE_EXACT
+  const section = sectionScope === SECTION_SCOPE_FACE_TIER_RANDOM ? null : normalizeSection(repaired.section)
   const priceRaw = raw.price ?? raw.售价 ?? raw.金额
   const sold = raw.status === 'sold' || raw.sold === true || isSold(priceRaw) || isSold(raw.status)
   return {
@@ -203,6 +231,7 @@ export function normalizeListing(raw) {
     show_date: normalizeDate(raw.show_date ?? raw.date),
     section_type: raw.section_type ? String(raw.section_type) : inferSectionType(section),
     section,
+    section_scope: sectionScope,
     row_label: rowLabel ? String(rowLabel).trim() : null,
     row_rank: rowToRank(rowLabel),
     seat_no: raw.seat_no ?? null,
@@ -211,7 +240,7 @@ export function normalizeListing(raw) {
     face_price: reliableFacePrice(raw),
     currency: 'CNY',
     status: sold ? 'sold' : 'available',
-    note: raw.note ?? raw.备注 ?? raw.描述 ?? null,
+    note: raw.note ?? raw.备注 ?? raw.描述 ?? (repaired.floor ? `楼层 ${repaired.floor}` : null),
     source_excerpt: raw.source_excerpt ?? null,
     source_bbox: raw.source_bbox ? (typeof raw.source_bbox === 'string' ? raw.source_bbox : JSON.stringify(raw.source_bbox)) : null,
     source_locator: raw.source_locator ?? null,

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { getUploadListings, confirmListings, patchListing, deleteListing, deleteUpload, patchUpload, getSellers } from '../api.js'
 
 const today = () => new Date().toISOString().slice(0, 10)
-const BLANK = () => ({ show_date: '', section: '', row_label: '', seat_no: '', quantity: '', face_price: '', price: '', status: 'available', note: '', source_excerpt: '手动录入' })
+const BLANK = () => ({ show_date: '', section: '', section_scope: 'exact', row_label: '', seat_no: '', quantity: '', face_price: '', price: '', status: 'available', note: '', source_excerpt: '手动录入' })
 
 // 纠错抽屉：新建(upload=null) 或 编辑已上传的一张表。改行/删行/加行/改整表来源与报价日期/删整表。
 export default function UploadEditor({ event, upload, onClose, onSaved }) {
@@ -25,7 +25,7 @@ export default function UploadEditor({ event, upload, onClose, onSaved }) {
   useEffect(() => {
     if (isNew) return
     getUploadListings(upload.id).then((ls) => setRows(ls.map((l) => ({
-      id: l.id, show_date: l.show_date || '', section: l.section || '', row_label: l.row_label || '',
+      id: l.id, show_date: l.show_date || '', section: l.section || '', section_scope: l.section_scope || 'exact', row_label: l.row_label || '',
       seat_no: l.seat_no || '', quantity: l.quantity ?? '', face_price: l.face_price ?? '',
       price: l.price ?? '', status: l.status || 'available', note: l.note || '', source_excerpt: l.source_excerpt || '',
     })))).catch((e) => setErr(e.message))
@@ -48,7 +48,7 @@ export default function UploadEditor({ event, upload, onClose, onSaved }) {
         // 改已有行
         for (const r of rows.filter((x) => x.id)) {
           await patchListing(r.id, {
-            show_date: r.show_date, section: r.section, row_label: r.row_label, seat_no: r.seat_no,
+            show_date: r.show_date, section: r.section, section_scope: r.section_scope, row_label: r.row_label, seat_no: r.seat_no,
             quantity: r.quantity, face_price: r.face_price, price: r.price, status: r.status, note: r.note,
           })
         }
@@ -126,7 +126,13 @@ export default function UploadEditor({ event, upload, onClose, onSaved }) {
                   {(rows || []).map((r, i) => (
                     <tr key={r.id ?? `new${i}`}>
                       <td><input className="cell" style={{ minWidth: 56 }} value={r.show_date} onChange={(e) => upd(i, 'show_date', e.target.value)} /></td>
-                      <td><input className="cell" style={{ minWidth: 52 }} value={r.section} onChange={(e) => upd(i, 'section', e.target.value)} /></td>
+                      <td>
+                        <select className="cell" value={r.section_scope === 'face_tier_random' ? '__random__' : '__exact__'}
+                          onChange={(e) => upd(i, 'section_scope', e.target.value === '__random__' ? 'face_tier_random' : 'exact')}>
+                          <option value="__exact__">具体区</option><option value="__random__">票面档随机</option>
+                        </select>
+                        {r.section_scope !== 'face_tier_random' && <input className="cell" style={{ minWidth: 52 }} value={r.section} onChange={(e) => upd(i, 'section', e.target.value)} />}
+                      </td>
                       <td><input className="cell" style={{ minWidth: 46 }} value={r.row_label} onChange={(e) => upd(i, 'row_label', e.target.value)} /></td>
                       <td><input className="cell" style={{ minWidth: 46 }} value={r.seat_no} onChange={(e) => upd(i, 'seat_no', e.target.value)} /></td>
                       <td><input className="cell" style={{ minWidth: 34 }} value={r.quantity} onChange={(e) => upd(i, 'quantity', e.target.value)} /></td>

@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { checkUploadSanity, checkPosterSanity, artistMatches, normalizeArtist } from '../lib/validate.mjs'
+import {
+  checkUploadSanity, checkPosterSanity, artistMatches, normalizeArtist, normalizePlace, placeMatches,
+} from '../lib/validate.mjs'
 
-const EV = { artist: 'TXT', city: '曼谷' }
+const EV = { artist: 'TXT', city: '曼谷', venue: 'IMPACT ARENA', show_dates: '8.21,8.22' }
 const goodRow = { section: 'A2', row: 'AH', price: 18000 }
 const okParsed = { doc_type: 'ticket_table', artist_hint: 'TXT', listings: [goodRow] }
 
@@ -23,6 +25,24 @@ describe('artistMatches 团名比对', () => {
   it('任一方缺信息 → 不下判断（视为匹配，避免误报）', () => {
     expect(artistMatches(null, 'TXT')).toBe(true)
     expect(artistMatches('TXT', '')).toBe(true)
+  })
+})
+
+describe('placeMatches 城市/场馆保守比对', () => {
+  it('大小写/空格/标点与已知城市中英文别名可匹配', () => {
+    expect(normalizePlace(' Impact Arena ')).toBe('IMPACTARENA')
+    expect(placeMatches('IMPACT', 'Impact Arena')).toBe(true)
+    expect(placeMatches('Macau', '澳门', { city: true })).toBe(true)
+  })
+
+  it('缺字段或未知的跨语言写法不武断判冲突', () => {
+    expect(placeMatches(null, 'IMPACT ARENA')).toBe(true)
+    expect(placeMatches('银河综艺馆', 'Galaxy Arena')).toBe(true)
+  })
+
+  it('双方明确且同语言不同才不匹配', () => {
+    expect(placeMatches('曼谷', '澳门', { city: true })).toBe(false)
+    expect(placeMatches('IMPACT ARENA', 'THUNDER DOME')).toBe(false)
   })
 })
 
@@ -50,6 +70,27 @@ describe('checkUploadSanity 上传兜底', () => {
     expect(w).toBeTruthy()
     expect(w.message).toContain('PLAVE')
     expect(w.message).toContain('TXT')
+  })
+
+  it('城市明确冲突 → city_mismatch；缺任一侧字段则不判断', () => {
+    const bad = checkUploadSanity({ ...okParsed, city_hint: '澳门' }, EV)
+    expect(bad.warnings.find((w) => w.code === 'city_mismatch')?.message).toContain('曼谷')
+    expect(checkUploadSanity({ ...okParsed, city_hint: null }, EV).warnings.map((w) => w.code)).not.toContain('city_mismatch')
+    expect(checkUploadSanity({ ...okParsed, city_hint: '澳门' }, { ...EV, city: null }).warnings.map((w) => w.code)).not.toContain('city_mismatch')
+  })
+
+  it('场馆明确冲突 → venue_mismatch；子串写法算匹配', () => {
+    const bad = checkUploadSanity({ ...okParsed, venue_hint: 'THUNDER DOME' }, EV)
+    expect(bad.warnings.find((w) => w.code === 'venue_mismatch')?.message).toContain('IMPACT ARENA')
+    expect(checkUploadSanity({ ...okParsed, venue_hint: 'IMPACT' }, EV).warnings.map((w) => w.code)).not.toContain('venue_mismatch')
+  })
+
+  it('演出日期有明确冲突 → show_date_mismatch；缺日期或无法解析则不判断', () => {
+    const bad = checkUploadSanity({ ...okParsed, listings: [{ ...goodRow, show_date: '8.23' }] }, EV)
+    expect(bad.warnings.find((w) => w.code === 'show_date_mismatch')?.message).toContain('8.23')
+    const good = checkUploadSanity({ ...okParsed, listings: [{ ...goodRow, show_date: '8月22日' }] }, EV)
+    expect(good.warnings.map((w) => w.code)).not.toContain('show_date_mismatch')
+    expect(checkUploadSanity(okParsed, EV).warnings.map((w) => w.code)).not.toContain('show_date_mismatch')
   })
 
   it('是报价表但一行没解析出来 → empty', () => {

@@ -56,9 +56,9 @@ export function copySection(buckets, section, toIdx) {
 }
 
 // 新建演唱会 +（可选）上传官方海报解析原价表（按价格分组确认）。
-export default function EventModal({ hasKey, onClose, onCreated }) {
-  const [form, setForm] = useState({ artist: '', tour_name: '', city: '', venue: '', show_dates: '', face_currency: '', face_fx_to_cny: '' })
-  const [eventId, setEventId] = useState(null)
+export default function EventModal({ hasKey, posterEvent = null, onClose, onCreated }) {
+  const [form, setForm] = useState(() => posterEvent ? { artist: posterEvent.artist || '', tour_name: posterEvent.tour_name || '', city: posterEvent.city || '', venue: posterEvent.venue || '', show_dates: posterEvent.show_dates || '', face_currency: posterEvent.face_currency || '', face_fx_to_cny: posterEvent.face_fx_to_cny || '' } : { artist: '', tour_name: '', city: '', venue: '', show_dates: '', face_currency: '', face_fx_to_cny: '' })
+  const [eventId, setEventId] = useState(() => posterEvent?.id ?? null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
   const [posterUploadId, setPosterUploadId] = useState(null)
@@ -71,6 +71,7 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
   const [heldPoster, setHeldPoster] = useState(null)  // 有疑问、暂缓进确认页的海报解析结果
   const [posterInfo, setPosterInfo] = useState(null)  // 海报读到的基本信息，确认时回传补全
   const fileRef = useRef()
+
 
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value })
   const totalSections = buckets ? buckets.reduce((n, b) => n + b.sections.length, 0) : 0
@@ -216,7 +217,7 @@ export default function EventModal({ hasKey, onClose, onCreated }) {
     <div className="overlay">
       <div className="modal" onClick={(e) => e.stopPropagation()} style={buckets ? { maxWidth: 980 } : undefined}>
         <div className="modal-head">
-          <strong>🎤 新建演唱会</strong>
+          <strong>{posterEvent ? '给已有演唱会补传海报' : '新建演唱会'}</strong>
           <div className="spacer" />
           <button className="btn sm" onClick={onClose}>关闭</button>
         </div>

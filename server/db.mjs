@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS listings (
   show_date      TEXT,                       -- 该座位对应的演出日期，如 "8.21"
   section_type   TEXT,                       -- 由分区代码推断：内场/看台/三层（可空）
   section        TEXT,                       -- 分区代码，如 A2 / B2 / SM / R
+  section_scope  TEXT DEFAULT 'exact',       -- exact | face_tier_random（同票面档所有区随机）
   row_label      TEXT,                       -- 排的原始标签（字母或数字），如 "AH" / "3"
   row_rank       INTEGER,                    -- 排的名次估计（A=1…；双字母 base-26），用于"前N排"筛选
   seat_no        TEXT,
@@ -104,6 +105,7 @@ for (const stmt of [
   // provisional=1：报价截图自动建的原价基准，待人工核对；0=海报确认/手动/老数据，均视为权威。
   // 存量库 ADD 后老档全默认 0（不误标待核对）。
   "ALTER TABLE event_tiers ADD COLUMN provisional INTEGER DEFAULT 0",
+  "ALTER TABLE listings ADD COLUMN section_scope TEXT DEFAULT 'exact'",
 ]) {
   try { db.exec(stmt) } catch { /* 列已存在 */ }
 }

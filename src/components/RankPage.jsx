@@ -131,7 +131,7 @@ export default function RankPage({ event }) {
       {result && result.top && (
         <div className="card best">
           <div className="muted">🏆 性价比最优（{result.top.matched_tier_label}）{result.top.show_date ? ` · ${result.top.show_date}` : ''}</div>
-          <div className="seat">{result.top.section} {fmtRow(result.top)}{result.top.note ? ` · ${result.top.note}` : ''}</div>
+          <div className="seat">{fmtSection(result.top)} {fmtRow(result.top)}{result.top.note ? ` · ${result.top.note}` : ''}</div>
           <div className="price">¥{result.top.price}</div>
           <div className="row" style={{ alignItems: 'center', gap: 12, marginTop: 10 }}>
             <SourceThumb fileUrl={result.top.file_url} bbox={result.top.source_bbox} width={180} height={44}
@@ -168,7 +168,7 @@ export default function RankPage({ event }) {
                       <td><SourceThumb fileUrl={r.file_url} bbox={r.source_bbox} width={150} height={40} onClick={() => setSrc(r)} fallbackText={r.source_excerpt} title="点击看来源截图" /></td>
                       <td><span className="badge accent">{r.matched_tier_label}</span></td>
                       {dates.length > 0 && <td className="muted">{r.show_date || '—'}</td>}
-                      <td><b>{r.section}</b> {fmtRow(r)}</td>
+                      <td><b>{fmtSection(r)}</b> {fmtRow(r)}</td>
                       <td><b>¥{r.price}</b></td>
                       {result.hasFaceValue && <td className="muted">{r.face_cny ? `¥${r.face_cny}` : '—'}</td>}
                       {result.hasFaceValue && <td>{r.markup ? <span className={`badge ${r.markup >= 4 ? 'bad' : r.markup >= 2.5 ? 'warn' : 'good'}`}>{r.markup}×</span> : '—'}</td>}
@@ -189,7 +189,7 @@ export default function RankPage({ event }) {
                     {result.overBudget.map((r) => (
                       <tr key={r.id}>
                         <td><span className="badge dim">{r.matched_tier_label}</span></td>
-                        <td><b>{r.section}</b> {fmtRow(r)}</td>
+                        <td><b>{fmtSection(r)}</b> {fmtRow(r)}</td>
                         <td><b>¥{r.price}</b></td>
                         <td>{r.markup ? <span className="badge warn">{r.markup}×</span> : ''}</td>
                         <td className="muted">{r.note || ''}</td>
@@ -216,6 +216,12 @@ function fmtRow(r) {
   return r.row_label ? `${r.row_label}排` : ''
 }
 
+
+function fmtSection(r) {
+  if (r.section_scope !== 'face_tier_random') return r.section
+  const candidates = r.section_candidates || []
+  return `票面档随机${candidates.length ? `（${candidates.join('/')}）` : ''}`
+}
 // 把 event_tiers 行按「票种名(或类型) + 原价」归组，每组含该档覆盖的所有区。
 // 供许愿池「一键加整档」用。按原价从高到低排（贵的通常更想坐，排前面）。
 export function groupTiers(tiers) {

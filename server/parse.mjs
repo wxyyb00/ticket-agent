@@ -41,14 +41,20 @@ const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会
 }
 
 规则：
+- 顶层必须额外返回 city_hint 和 venue_hint：只抄图中明确出现的演出城市、场馆原文；
+  看不出就填 null。不要从用户提供的“本场演唱会背景”复制或猜测，这两个字段专门用于传错图校验。
 - **只抽真实数据行**。跳过标题行、表头行、以及"日期分界线/8月22日"这类分隔行、底部说明("售出不退换"等)。
 - 一行一条，逐行抽全，不遗漏、不编造。
 - source_excerpt 必须是原文真实存在的片段，供用户溯源核对，绝不能杜撰。
+- 注意有些黄牛表会把楼层写在“区域”列（如 1F/2F/FLOOR），把真正的区域和排写在“位置”列（如 C2区1排）。此时 section 必须填真正区域 C2，row 填 1排；不要把 1F 当成 section。
 - **不要输出 source_bbox 字段**：图片表格逐行定位本就不准，省掉它把输出长度让给多放几行（溯源靠 source_excerpt 高亮即可）。
 - 数字只保留数值，去掉货币符号/逗号。
 - **只有一个金额列/一个可见金额时，它是人民币售价 price，face_price 必须填 null**。
   只有表头或该行明确写了独立的「原价/票面/面值/face price」列或标签，才能填写 face_price。
   绝不能把同一个可见金额复制到 price 和 face_price 两个字段里。
+- 若「区域/分区」单元格明确写着 **N/A、NA、随机、任意区或 RANDOM**，这不是缺失：
+  它表示在该行 face_price 对应的票面档内随机分区。请把原标记原样填进 section（不要改成 null，也不要猜具体区）；
+  后端会按票面档关联所有候选区。
 - **doc_type 不是 ticket_table 时，listings 必须返回空数组 []**，不要硬凑。判断错了让用户传错图入库，
   比少抽几行严重得多。`
 
@@ -111,6 +117,20 @@ function salvageJson(text) {
 // 兼容旧签名：返回对象或 null（现存 extractJson 单测依赖这个）。
 function extractJson(text) { return salvageJson(text).value }
 
+function finalizeParsedListings(value, partial = false) {
+  return {
+    doc_type: value.doc_type ?? null,
+    artist_hint: value.artist_hint ?? null,
+    seller_label: value.seller_label ?? null,
+    header_color: value.header_color ?? null,
+    quote_date: value.quote_date ?? null,
+    city_hint: value.city_hint ?? null,
+    venue_hint: value.venue_hint ?? null,
+    listings: value.listings.map(sanitizeListingFacePrice),
+    partial,
+  }
+}
+
 // input: { imageDataUrl?, text?, eventContext? }
 // 返回 { seller_label, listings: [...] }（listings 为模型原始抽取，未归一化）
 export async function parseListings({ imageDataUrl, text, eventContext = '' }) {
@@ -158,13 +178,7 @@ export async function parseListings({ imageDataUrl, text, eventContext = '' }) {
     err.raw = r.content
     throw err
   }
-  return {
-    seller_label: r.value.seller_label ?? null,
-    header_color: r.value.header_color ?? null,
-    quote_date: r.value.quote_date ?? null,
-    listings: r.value.listings.map(sanitizeListingFacePrice),
-    partial: r.partial,   // true=截断救回、可能不全 → index.mjs 转成非阻塞警告
-  }
+  return finalizeParsedListings(r.value, r.partial)
 }
 
 const POSTER_SYSTEM = `你是演唱会**官方购票海报/票档图**的解析器。海报常见结构是「**色块座位图 + 颜色价格图例(PRICING)**」：
@@ -253,4 +267,4 @@ export async function parsePoster({ imageDataUrls, imageDataUrl, eventContext = 
   }
 }
 
-export { extractJson, salvageJson }
+export { extractJson, salvageJson, finalizeParsedListings }

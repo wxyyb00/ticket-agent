@@ -93,3 +93,11 @@ describe('TrackPage 追踪页', () => {
     expect(await screen.findByText(/还没关注任何位置/)).toBeTruthy()
   })
 })
+describe('TrackPage 随机票面档', () => {
+  it('标题显示票面档随机及票面价，不留空区名', async () => {
+    renderPage([{ ...POSITION, position_key: '8.8|FACE:1680|', meta: {
+      section: null, section_scope: 'face_tier_random', face_price: 1680, show_date: '8.8',
+    } }])
+    expect(await screen.findByText(/票面档随机（1680档）/)).toBeTruthy()
+  })
+})

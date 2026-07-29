@@ -18,7 +18,7 @@ vi.mock('../api.js', () => ({
   deleteListing: vi.fn(() => Promise.resolve({})),
   deleteUpload: vi.fn(() => Promise.resolve({})),
 }))
-import { parseImage, confirmListings, listUploads, patchUpload } from '../api.js'
+import { parseImage, confirmListings, listUploads, patchUpload, deleteUpload } from '../api.js'
 
 const EV = { id: 1, artist: 'PPW', city: '曼谷', venue: '' }
 const file = (name) => new File(['x'], name, { type: 'image/jpeg' })
@@ -237,5 +237,47 @@ describe('UploadPage 拖拽归类', () => {
     })
     expect(patchUpload).not.toHaveBeenCalled()
     expect(screen.getByText('🔧 纠错 / 编辑')).toBeTruthy()
+  })
+})
+
+describe('UploadPage 票面档随机反馈', () => {
+  it('N/A 归一后入库，明确提示会按票面价匹配候选区', async () => {
+    parseImage.mockResolvedValueOnce({
+      upload_id: 99,
+      rows: [{ section: null, section_scope: 'face_tier_random', face_price: 1680, price: 1600 }],
+      warnings: [],
+    })
+    await renderPage()
+    await act(async () => { pickFiles('na.jpg') })
+    await waitFor(() => expect(screen.getByText(/识别到 1 条“票面档随机”报价/)).toBeTruthy())
+  })
+})
+
+describe('UploadPage 概览信息冲突', () => {
+  it('城市/场馆/日期明确冲突时暂停自动入库，等待人工决定', async () => {
+    parseImage.mockResolvedValueOnce({
+      upload_id: 100,
+      rows: [{ section: 'A2', row_label: 'A', price: 1000 }],
+      warnings: [{ code: 'city_mismatch', message: '图上城市是澳门，当前场次是曼谷。' }],
+    })
+    await renderPage()
+    await act(async () => { pickFiles('wrong-city.jpg') })
+    expect(confirmListings).not.toHaveBeenCalled()
+    expect((await screen.findAllByText(/已暂缓入库/)).length).toBeGreaterThan(0)
+    expect(screen.getByText(/图上城市是澳门/)).toBeTruthy()
+    expect(screen.getByText('确认无误，仍然入库')).toBeTruthy()
+  })
+
+  it('丢弃可疑解析时删除已落盘的图片上传记录', async () => {
+    parseImage.mockResolvedValueOnce({
+      upload_id: 101,
+      rows: [{ section: 'A2', price: 1000 }],
+      warnings: [{ code: 'city_mismatch', message: '图上城市是澳门，当前场次是曼谷。' }],
+    })
+    await renderPage()
+    await act(async () => { pickFiles('wrong-city.jpg') })
+    await act(async () => { fireEvent.click(screen.getByText('丢弃（删除图片）')) })
+    expect(deleteUpload).toHaveBeenCalledWith(101)
+    expect(screen.getByText(/已丢弃/)).toBeTruthy()
   })
 })

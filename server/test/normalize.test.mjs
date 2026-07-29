@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   toNumber, normalizeSection, splitSections, inferSectionType, rowToRank, parseRowRange,
-  normalizeDate, parsePrice, normalizeListing, positionKey,
+  normalizeDate, parsePrice, normalizeListing, positionKey, isRandomSection, repairFloorSection,
 } from '../lib/normalize.mjs'
 
 describe('toNumber', () => {
@@ -37,6 +37,18 @@ describe('normalizeSection', () => {
     expect(normalizeSection('内场1区')).toBe('内场1区')
     expect(normalizeSection('山顶区')).toBe('山顶区')
     expect(normalizeSection('看台区')).toBe('看台区')
+  })
+})
+
+describe('repairFloorSection', () => {
+  it('楼层列 + 位置列中的区排 → 提取真实区和排', () => {
+    expect(repairFloorSection('1F', 'C2区1排')).toEqual({ section: 'C2', row_label: '1排', floor: '1F' })
+    expect(normalizeListing({ section: '2F', row: 'C3区10排', price: 3300 })).toMatchObject({ section: 'C3', row_label: '10排', row_rank: 10, note: '楼层 2F' })
+    expect(normalizeListing({ section: 'FLOOR', row: 'T1区1排', price: 10800 }).section).toBe('T1')
+  })
+  it('不满足明确区排格式时不猜', () => {
+    expect(repairFloorSection('1F', 'AH')).toEqual({ section: '1F', row_label: 'AH', floor: null })
+    expect(normalizeListing({ section: '1F', row: 'AH', price: 4300 })).toMatchObject({ section: '1F', row_label: 'AH' })
   })
 })
 
@@ -110,6 +122,12 @@ describe('positionKey', () => {
     expect(positionKey(base)).not.toBe(positionKey({ ...base, row_label: 'AN' }))
     expect(positionKey(base)).not.toBe(positionKey({ ...base, show_date: '8.22' }))
   })
+  it('随机票面档按 face_price 分开关注和聚合', () => {
+    const random = { show_date: '8.8', section: null, row_label: null, section_scope: 'face_tier_random' }
+    expect(positionKey({ ...random, face_price: 1680 }))
+      .not.toBe(positionKey({ ...random, face_price: 1980 }))
+  })
+
 })
 
 describe('normalizeListing', () => {
@@ -130,6 +148,16 @@ describe('normalizeListing', () => {
     expect(out.status).toBe('sold')
     expect(out.price).toBe(null)
   })
+  it('区域 N/A 是票面档随机，不是具体分区或普通缺失', () => {
+    expect(isRandomSection('N/A')).toBe(true)
+    expect(isRandomSection('随机')).toBe(true)
+    expect(isRandomSection(null)).toBe(false)
+    const out = normalizeListing({ section: 'N/A', face_price: 1680, price: 1600 })
+    expect(out).toMatchObject({
+      section: null, section_scope: 'face_tier_random', face_price: 1680, price: 1600,
+    })
+  })
+
 })
 
 describe('splitSections 复合 section 兜底拆分', () => {

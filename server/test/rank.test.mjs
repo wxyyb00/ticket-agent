@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { matchTier, bestTierIndex, rankListings } from '../lib/rank.mjs'
+import { matchTier, bestTierIndex, rankListings, attachTierCandidates } from '../lib/rank.mjs'
 
 // 偏好（真实场馆代码）：首选 A2 前5排 > 其次 B2 前3排 > 再次 SM。预算 20000。
 const tiers = [
@@ -56,5 +56,26 @@ describe('rankListings', () => {
   it('降预算只剩便宜位', () => {
     const r = rankListings(listings, { budget: 7000, tiers })
     expect(r.top.id).toBe(4)
+  })
+})
+
+describe('票面档随机报价', () => {
+  it('按同票面 event_tiers 补候选区，并可命中任一候选区偏好', () => {
+    const [listing] = attachTierCandidates(
+      [{ section: null, section_scope: 'face_tier_random', face_price: 1680 }],
+      [{ section: '202', face_price: 1680 }, { section: '203', face_price: 1680 }, { section: '215', face_price: 1980 }],
+    )
+    expect(listing.section_candidates).toEqual(['202', '203'])
+    expect(matchTier(listing, { section: '203' })).toBe(true)
+    expect(matchTier(listing, { section: '215' })).toBe(false)
+  })
+
+  it('没有对应票面档时不猜候选区', () => {
+    const [listing] = attachTierCandidates(
+      [{ section: null, section_scope: 'face_tier_random', face_price: 1680 }],
+      [{ section: '215', face_price: 1980 }],
+    )
+    expect(listing.section_candidates).toEqual([])
+    expect(matchTier(listing, { section: '215' })).toBe(false)
   })
 })

@@ -8,6 +8,8 @@ function norm(v) {
 }
 
 export function fingerprint(listing) {
+  // 随机档没有具体 section/row；票面价是区分「1680 档随机」和「1980 档随机」的位置身份。
+  const randomTier = listing.section_scope === 'face_tier_random'
   const key = [
     norm(listing.seller_label),
     norm(listing.show_date),
@@ -15,6 +17,7 @@ export function fingerprint(listing) {
     norm(listing.section),
     norm(listing.row_label),
     norm(listing.seat_no),
+    randomTier ? norm(listing.face_price) : '',
   ].join('|')
   return crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)
 }

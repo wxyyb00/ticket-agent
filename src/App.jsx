@@ -22,6 +22,7 @@ export default function App() {
   const [eventId, setEventId] = useState(null)
   const [tab, setTab] = useState('upload')
   const [showEventModal, setShowEventModal] = useState(false)
+  const [posterEventId, setPosterEventId] = useState(null)
   const [needAuth, setNeedAuth] = useState(false)
   const [deletedNote, setDeletedNote] = useState(null)
 
@@ -59,7 +60,7 @@ export default function App() {
                 </option>
               ))}
             </select>
-            <button className="btn sm" onClick={() => setShowEventModal(true)}>＋ 新建/海报</button>
+            <button className="btn sm" onClick={() => { setPosterEventId(null); setShowEventModal(true) }}>＋ 新建演唱会</button>
           </div>
           <div className="spacer" />
           <div className="tabs main-nav">
@@ -99,7 +100,7 @@ export default function App() {
         ) : (
           <>
             {tab === 'info' && (
-              <InfoPage event={currentEvent} onDeleted={(deletedId, r) => {
+              <InfoPage event={currentEvent} onAddPoster={() => { setPosterEventId(eventId); setShowEventModal(true) }} onDeleted={(deletedId, r) => {
                 // 手机走隧道每个来回 0.6~5s，所以直接用 DELETE 响应带回的列表，不再 listEvents()
                 const evs = r.events ?? events.filter((e) => e.id !== deletedId)
                 setEvents(evs)
@@ -113,7 +114,9 @@ export default function App() {
               }} onUpdated={() => reloadEvents()} />
             )}
             {/* key=event.id：每场一个独立 UploadPage 实例，解析中(busy/progress)的状态不会串到别场 */}
-            {tab === 'upload' && <UploadPage key={currentEvent.id} event={currentEvent} hasKey={config?.hasKey} />}
+            <div style={{ display: tab === 'upload' ? 'block' : 'none' }} aria-hidden={tab !== 'upload'}>
+              <UploadPage key={currentEvent.id} event={currentEvent} hasKey={config?.hasKey} />
+            </div>
             {tab === 'rank' && <RankPage event={currentEvent} />}
             {tab === 'track' && <TrackPage event={currentEvent} />}
             {tab === 'trends' && <TrendsPage event={currentEvent} />}
@@ -123,10 +126,9 @@ export default function App() {
 
       {showEventModal && (
         <EventModal
-          events={events}
-          currentEventId={eventId}
+          posterEvent={posterEventId ? currentEvent : null}
           hasKey={config?.hasKey}
-          onClose={() => setShowEventModal(false)}
+          onClose={() => { setShowEventModal(false); setPosterEventId(null) }}
           onCreated={async (newId) => { await reloadEvents(); if (newId) setEventId(newId) }}
         />
       )}

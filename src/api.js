@@ -104,7 +104,8 @@ export const watchTrack = (eventId) => jsonFetch(`/api/watch-track?event_id=${ev
 // 位置聚合键（与后端 normalize.positionKey 保持一致）
 export const positionKey = (l) => {
   const norm = (v) => String(v ?? '').trim().toUpperCase().replace(/\s+/g, '')
-  return [norm(l.show_date), norm(l.section), norm(l.row_label)].join('|')
+  const position = l.section_scope === 'face_tier_random' ? `FACE:${norm(l.face_price)}` : norm(l.section)
+  return [norm(l.show_date), position, norm(l.row_label)].join('|')
 }
 
 export const rank = (body) =>

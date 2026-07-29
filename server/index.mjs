@@ -13,7 +13,7 @@ import { config } from './llm.mjs'
 import { parseListings, parsePoster } from './parse.mjs'
 import { normalizeListing, inferSectionType, normalizeSection, splitSections, parsePrice, positionKey } from './lib/normalize.mjs'
 import { fingerprint } from './lib/fingerprint.mjs'
-import { rankListings } from './lib/rank.mjs'
+import { rankListings, attachTierCandidates } from './lib/rank.mjs'
 import { attachFace } from './lib/markup.mjs'
 import { computeEventInfoFill, isCurrencyCode } from './lib/eventinfo.mjs'
 import { dedupeSourcesByUpload, buildPositionTrack } from './lib/track.mjs'
@@ -446,6 +446,8 @@ app.post('/api/parse', upload.single('image'), async (req, res) => {
       quote_date_hint: parsed.quote_date ?? null,
       doc_type: parsed.doc_type ?? null,
       artist_hint: parsed.artist_hint ?? null,
+      city_hint: parsed.city_hint ?? null,
+      venue_hint: parsed.venue_hint ?? null,
       warnings: sanity.warnings,
       rows, // 未入库，交前端确认/编辑
     })
@@ -481,10 +483,10 @@ app.post('/api/listings/confirm', (req, res) => {
 
   const capAt = capturedAtFrom(quote_date)
   const insert = db.prepare(`INSERT INTO listings
-    (upload_id, event_id, seller_label, show_date, section_type, section, row_label, row_rank,
+    (upload_id, event_id, seller_label, show_date, section_type, section, section_scope, row_label, row_rank,
      seat_no, quantity, price, face_price, currency, status, note,
      source_excerpt, source_bbox, source_locator, fingerprint, captured_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, COALESCE(?, datetime('now')))`)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, COALESCE(?, datetime('now')))`)
   let n = 0
   for (const r0 of rows) {
     const r = normalizeListing(r0)
@@ -492,7 +494,7 @@ app.post('/api/listings/confirm', (req, res) => {
     else if (r0.seller_override) r.seller_label = r0.seller_override
     const fp = fingerprint(r)
     insert.run(
-      upload_id, event_id, r.seller_label, r.show_date, r.section_type, r.section,
+      upload_id, event_id, r.seller_label, r.show_date, r.section_type, r.section, r.section_scope,
       r.row_label, r.row_rank, r.seat_no, r.quantity, r.price, r.face_price, r.currency, r.status, r.note,
       r.source_excerpt, r.source_bbox, r.source_locator, fp, capAt
     )
@@ -503,7 +505,7 @@ app.post('/api/listings/confirm', (req, res) => {
   // 只对 tiers 里**还没有**的区、且**≥2 条报价一致**的自动填，标 provisional=1，
   // 概览页一眼确认即可。绝不覆盖已存在的档(海报确认/手动)；孤证走 face-check 存疑建议。
   let seeded = 0
-  const withFace = db.prepare('SELECT section, price, face_price, source_excerpt FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(event_id)
+  const withFace = db.prepare("SELECT section, price, face_price, source_excerpt FROM listings WHERE event_id=? AND face_price IS NOT NULL AND section_scope='exact'").all(event_id)
   const curTiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(event_id)
   const seeds = autoSeedFaces(withFace, curTiers)
   if (seeds.length) {
@@ -565,9 +567,9 @@ app.patch('/api/listings/:id', (req, res) => {
   if (req.body.seller_label != null) r.seller_label = req.body.seller_label
   else r.seller_label = cur.seller_label
   const fp = fingerprint(r)
-  db.prepare(`UPDATE listings SET seller_label=?, show_date=?, section_type=?, section=?, row_label=?, row_rank=?,
+  db.prepare(`UPDATE listings SET seller_label=?, show_date=?, section_type=?, section=?, section_scope=?, row_label=?, row_rank=?,
     seat_no=?, quantity=?, price=?, face_price=?, status=?, note=?, source_excerpt=?, fingerprint=? WHERE id=?`)
-    .run(r.seller_label, r.show_date, r.section_type, r.section, r.row_label, r.row_rank,
+    .run(r.seller_label, r.show_date, r.section_type, r.section, r.section_scope, r.row_label, r.row_rank,
          r.seat_no, r.quantity, r.price, r.face_price, r.status, r.note, r.source_excerpt, fp, id)
   res.json(db.prepare('SELECT * FROM listings WHERE id=?').get(id))
 })
@@ -646,7 +648,7 @@ app.get('/api/watch-track', (req, res) => {
     if (!groups.has(k)) {
       groups.set(k, {
         position_key: k,
-        meta: { section: l.section, section_type: l.section_type, row_label: l.row_label, show_date: l.show_date, note: l.note },
+        meta: { section: l.section, section_scope: l.section_scope, face_price: l.face_price, section_type: l.section_type, row_label: l.row_label, show_date: l.show_date, note: l.note },
         listings: [], sources: [],
       })
     }
@@ -709,7 +711,8 @@ app.post('/api/rank', (req, res) => {
   if (!event_id) return res.status(400).json({ error: 'event_id 必填' })
   const ev = db.prepare('SELECT face_fx_to_cny FROM events WHERE id=?').get(Number(event_id))
   const fx = ev?.face_fx_to_cny ?? 1
-  const listings = latestListings(Number(event_id), show_date || null)
+  const eventTiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(Number(event_id))
+  const listings = attachTierCandidates(latestListings(Number(event_id), show_date || null), eventTiers)
   const result = rankListings(listings, {
     budget: budget == null ? Infinity : Number(budget),
     tiers: Array.isArray(tiers) ? tiers : [],

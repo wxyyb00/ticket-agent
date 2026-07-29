@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
-import { parseImage, parseText, confirmListings, listUploads, patchUpload, ABORTED } from '../api.js'
+import { parseImage, parseText, confirmListings, listUploads, patchUpload, deleteUpload, ABORTED } from '../api.js'
 import SourceThumb from './SourceThumb.jsx'
 import UploadEditor from './UploadEditor.jsx'
 import { isNearDuplicate } from '../../server/lib/track.mjs'
@@ -45,11 +45,19 @@ export default function UploadPage({ event, hasKey }) {
   const [editing, setEditing] = useState(null)   // upload 对象 | 'new' | null
   const [progress, setProgress] = useState(null)  // {done, total} | null，多图批处理进度
   const [held, setHeld] = useState([])            // 有疑问、暂缓入库的解析结果，等用户定夺
+  const [editingSeller, setEditingSeller] = useState(null)
+  const [sellerDraft, setSellerDraft] = useState('')
+  const [sellerSaving, setSellerSaving] = useState(false)
   const fileRef = useRef()
   const abortRef = useRef(null)    // 当前这张的 AbortController
   const cancelRef = useRef(false)  // 用户已点取消 → 循环不再往下走
 
-  const ctx = `${event.artist} ${event.city || ''} ${event.venue || ''}`.trim()
+  const ctx = [
+    `艺人：${event.artist}`,
+    event.city && `城市：${event.city}`,
+    event.venue && `场馆：${event.venue}`,
+    event.show_dates && `演出日期：${event.show_dates}`,
+  ].filter(Boolean).join('；')
   const loadUploads = () => listUploads(event.id).then(setUploads).catch(() => setUploads([]))
   useEffect(() => { loadUploads() }, [event.id])
   // 说明：本组件在 App 里按 event.id key，切场=卸载旧实例、挂载新实例 → 解析中(busy)的状态
@@ -69,11 +77,18 @@ export default function UploadPage({ event, hasKey }) {
       upload_id: r.upload_id, event_id: event.id, rows,
       seller_label: r.suggested_seller || r.seller_label || null, quote_date: eff,
     })
-    return { inserted: res.inserted || 0, seeded: res.seeded_tiers || 0 }
+    return {
+      inserted: res.inserted || 0,
+      seeded: res.seeded_tiers || 0,
+      randomTiers: r.rows.filter((x) => x.section_scope === 'face_tier_random').length,
+    }
   }
 
   // 这几类问题（传错团/传错图/传成海报）不该悄悄入库，先拦下来问用户
-  const BLOCKING = new Set(['not_ticket', 'is_poster', 'artist_mismatch'])
+  const BLOCKING = new Set([
+    'not_ticket', 'is_poster', 'artist_mismatch',
+    'city_mismatch', 'venue_mismatch', 'show_date_mismatch',
+  ])
   const blockersOf = (r) => (r.warnings || []).filter((w) => BLOCKING.has(w.code))
   // partial=大表被截断只救回部分行(非阻塞)：照常入库，但要提示用户这张可能不全、建议重传。
   const isPartial = (r) => (r.warnings || []).some((w) => w.code === 'partial')
@@ -86,7 +101,7 @@ export default function UploadPage({ event, hasKey }) {
     setErr(null); setNotice(null); setHeld([]); setBusy(true)
     setProgress({ done: 0, total: files.length })
     cancelRef.current = false
-    let ok = 0, inserted = 0, seeded = 0, partials = 0, cancelledAt = null
+    let ok = 0, inserted = 0, seeded = 0, randomTiers = 0, partials = 0, cancelledAt = null
     const fails = [], holds = []
     for (let i = 0; i < files.length; i++) {
       if (cancelRef.current) { cancelledAt = i; break }   // 上一张结束后用户点了取消
@@ -96,7 +111,7 @@ export default function UploadPage({ event, hasKey }) {
         const r = await parseImage(files[i], event.id, ctx, ctl.signal)
         const blockers = blockersOf(r)
         if (blockers.length) holds.push({ name: files[i].name, parsed: r, warnings: blockers })
-        else { const p = await importParsed(r); inserted += p.inserted; seeded += p.seeded; ok++; if (isPartial(r)) partials++ }
+        else { const p = await importParsed(r); inserted += p.inserted; seeded += p.seeded; randomTiers += p.randomTiers; ok++; if (isPartial(r)) partials++ }
       } catch (e) {
         if (e?.code === ABORTED) { cancelledAt = i; break }   // 取消不算失败
         fails.push({ name: files[i].name, message: e.message })   // 保留失败原因，别静默吞掉
@@ -113,6 +128,7 @@ export default function UploadPage({ event, hasKey }) {
     if (partials) bits.push(`⚠️ 其中 ${partials} 张内容太长被截断、可能没读全，建议重传这几张核对`)
     if (fails.length) bits.push(`${fails.length} 张失败：${fails.map((f) => `${f.name}（${f.message}）`).join('；')}`)
     if (seeded) bits.push(`已自动建立 ${seeded} 个区的原价（待核对，去「概览」确认）`)
+    if (randomTiers) bits.push(`识别到 ${randomTiers} 条“票面档随机”报价，将按票面价匹配该档所有候选区`)
     setNotice(bits.join('；') + '。有误的话点下方缩略图纠错。')
   }
 
@@ -133,6 +149,23 @@ export default function UploadPage({ event, hasKey }) {
       await loadUploads()
     } catch (e) { setErr(e.message) }
   }
+
+  function beginSellerEdit(seller) {
+    setEditingSeller(seller)
+    setSellerDraft(seller === '未命名来源' ? '' : seller)
+  }
+
+  async function saveSellerEdit(seller, list) {
+    const label = sellerDraft.trim()
+    if (!label) { setErr('来源名称不能为空'); return }
+    if (label === seller) { setEditingSeller(null); return }
+    setSellerSaving(true); setErr(null)
+    try {
+      await Promise.all(list.map((u) => patchUpload(u.id, { seller_label: label, quote_date: u.quote_date })))
+      setEditingSeller(null)
+      await loadUploads()
+    } catch (e) { setErr(e.message) } finally { setSellerSaving(false) }
+  }
   const thumbDrag = usePointerDrag({ onDrop: onGroupDrop })
   // 点缩略图进纠错（拖拽后抑制这次点击）
   const openEditor = (u) => { if (thumbDrag.justDragged()) return; setEditing(u) }
@@ -152,6 +185,7 @@ export default function UploadPage({ event, hasKey }) {
         setText('')
         setNotice(`✓ 已入库 ${p.inserted} 条（报价日期 ${quoteDate}）`
           + (p.seeded ? `；已自动建立 ${p.seeded} 个区的原价（待核对，去「概览」确认）` : '')
+          + (p.randomTiers ? `；识别到 ${p.randomTiers} 条“票面档随机”报价，将按票面价匹配候选区` : '')
           + (isPartial(r) ? '；⚠️ 内容太长被截断、可能没读全，建议重传核对' : '')
           + '。有误的话点下方缩略图纠错。')
       }
@@ -170,7 +204,20 @@ export default function UploadPage({ event, hasKey }) {
       const p = await importParsed(h.parsed)
       setHeld(held.filter((_, j) => j !== idx))
       await loadUploads()
-      setNotice(`✓ 已按你的确认入库 ${p.inserted} 条（${h.name}）${p.seeded ? `；已自动建立 ${p.seeded} 个区的原价（待核对）` : ''}。`)
+      setNotice(`✓ 已按你的确认入库 ${p.inserted} 条（${h.name}）${p.seeded ? `；已自动建立 ${p.seeded} 个区的原价（待核对）` : ''}`
+        + `${p.randomTiers ? `；识别到 ${p.randomTiers} 条“票面档随机”报价` : ''}。`)
+    } catch (e) { setErr(e.message) } finally { setBusy(false) }
+  }
+
+  // 用户明确丢弃可疑解析：连同解析接口已先落盘的原图/空 uploads 行一起删除。
+  async function discardHeld(idx) {
+    const h = held[idx]
+    setBusy(true)
+    try {
+      if (h?.parsed?.upload_id) await deleteUpload(h.parsed.upload_id)
+      setHeld((items) => items.filter((_, j) => j !== idx))
+      await loadUploads()
+      setNotice('已丢弃「' + h.name + '」及其上传图片。')
     } catch (e) { setErr(e.message) } finally { setBusy(false) }
   }
 
@@ -261,7 +308,7 @@ export default function UploadPage({ event, hasKey }) {
             </div>
             <div className="row">
               <button className="btn sm primary" disabled={busy} onClick={() => acceptHeld(i)}>确认无误，仍然入库</button>
-              <button className="btn sm" disabled={busy} onClick={() => setHeld(held.filter((_, j) => j !== i))}>丢弃</button>
+              <button className="btn sm" disabled={busy} onClick={() => discardHeld(i)}>丢弃（删除图片）</button>
             </div>
           </div>
         ))}
@@ -269,7 +316,7 @@ export default function UploadPage({ event, hasKey }) {
 
       {/* 已上传的表格（按来源归行） */}
       <div className="card" {...thumbDrag.zoneProps}>
-        <div className="row"><h2>已上传的表格</h2><div className="spacer" /><span className="muted">{uploads.length} 张 · 点缩略图查看/纠错</span></div>
+        <div className="row"><h2>已上传的表格</h2><div className="spacer" /><span className="muted">{uploads.length} 张 · 点缩略图查看/纠错 · 双击来源标题可重命名</span></div>
         {nearDups.length > 0 && (
           <div className="notice warn" style={{ marginTop: 10 }}>
             ⚠️ 有表名长得很像：{nearDups.map(([a, b]) => `「${a}」和「${b}」`).join('、')}。
@@ -283,7 +330,18 @@ export default function UploadPage({ event, hasKey }) {
             <div key={seller} data-seller={seller} ref={thumbDrag.targetRef(seller)}
               className={thumbDrag.over === seller && thumbDrag.dragging && (thumbDrag.dragging.seller_label || '未命名来源') !== seller ? 'drop-target-group' : ''}
               style={{ marginTop: 14 }}>
-              <div className="section-title" style={{ marginBottom: 8 }}>{seller} <span className="muted">· {list.length} 次上传（拖动缩略图可改归属）</span></div>
+              <div className="section-title" style={{ marginBottom: 8 }}>
+                {editingSeller === seller ? (
+                  <input className="inp" autoFocus value={sellerDraft} placeholder="来源名称"
+                    onChange={(e) => setSellerDraft(e.target.value)}
+                    onBlur={(e) => { if (e.currentTarget.dataset.skipBlur !== '1') saveSellerEdit(seller, list) }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.dataset.skipBlur = '1'; saveSellerEdit(seller, list) } if (e.key === 'Escape') { e.currentTarget.dataset.skipBlur = '1'; setEditingSeller(null) } }}
+                    disabled={sellerSaving} />
+                ) : (
+                  <span title="双击修改来源名称" onDoubleClick={() => beginSellerEdit(seller)}>{seller}</span>
+                )}
+                <span className="muted"> · {list.length} 次上传（拖动缩略图可改归属）</span>
+              </div>
               <div className="thumb-row">
                 {list.map((u) => (
                   <div key={u.id} className={`thumb-cell${thumbDrag.dragging && thumbDrag.dragging.id === u.id ? ' dragging' : ''}`}

@@ -32,6 +32,7 @@ describe('EventModal required fields', () => {
       face_fx_to_cny: 0.21,
     }))
   })
+
 })
 
 describe('moveSection 纯函数（拖拽改档）', () => {

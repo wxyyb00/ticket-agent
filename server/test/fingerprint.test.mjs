@@ -18,3 +18,11 @@ describe('fingerprint', () => {
     expect(fingerprint(base)).not.toBe(fingerprint({ ...base, seller_label: 'PPW蓝表' }))
   })
 })
+
+describe('随机票面档 fingerprint', () => {
+  it('用票面价区分位置身份', () => {
+    const random = { seller_label: 'PPW', show_date: '8.8', section: null, row_label: null, section_scope: 'face_tier_random' }
+    expect(fingerprint({ ...random, face_price: 1680 }))
+      .not.toBe(fingerprint({ ...random, face_price: 1980 }))
+  })
+})

@@ -2,6 +2,8 @@
 // 立场：**只警告、不拦截**。涉钱的事人工过目（CLAUDE.md 的 human-in-loop 不变量），
 // 这里负责把"这图可能不对"喊出来，最终由用户决定要不要留。
 
+import { normalizeDate } from './normalize.mjs'
+
 // 把艺人/团名归一到可比较形式：去空格/标点、转大写。
 // 'TOMORROW X TOGETHER' → 'TOMORROWXTOGETHER'
 export function normalizeArtist(raw) {
@@ -13,6 +15,38 @@ export function artistMatches(a, b) {
   const x = normalizeArtist(a), y = normalizeArtist(b)
   if (!x || !y) return true          // 有一边缺信息 → 不下判断，不算冲突
   return x === y || x.includes(y) || y.includes(x)
+}
+
+const CITY_ALIASES = new Map([
+  ['澳门', 'MACAU'], ['澳門', 'MACAU'], ['MACAO', 'MACAU'], ['MACAU', 'MACAU'],
+  ['香港', 'HONGKONG'], ['HONGKONG', 'HONGKONG'],
+  ['曼谷', 'BANGKOK'], ['BANGKOK', 'BANGKOK'],
+  ['首尔', 'SEOUL'], ['首爾', 'SEOUL'], ['SEOUL', 'SEOUL'],
+  ['东京', 'TOKYO'], ['東京', 'TOKYO'], ['TOKYO', 'TOKYO'],
+  ['大阪', 'OSAKA'], ['OSAKA', 'OSAKA'],
+])
+
+export function normalizePlace(raw) {
+  return String(raw ?? '').toUpperCase().replace(/[\s\-_/·・.,'\x22()（）]/g, '').replace(/市$/, '')
+}
+
+// 缺字段不判断；同语言明确不同才冲突。跨中英文且没有已知城市别名时也不武断拦截。
+export function placeMatches(a, b, { city = false } = {}) {
+  let x = normalizePlace(a), y = normalizePlace(b)
+  if (!x || !y) return true
+  if (city) { x = CITY_ALIASES.get(x) || x; y = CITY_ALIASES.get(y) || y }
+  if (x === y || x.includes(y) || y.includes(x)) return true
+  const xCjk = /[\u3400-\u9fff]/.test(x), yCjk = /[\u3400-\u9fff]/.test(y)
+  return xCjk !== yCjk
+}
+
+function dateKeys(values) {
+  const out = new Set()
+  for (const raw of values || []) {
+    const value = normalizeDate(raw)
+    if (/^\d{1,2}\.\d{1,2}$/.test(String(value || ''))) out.add(value)
+  }
+  return out
 }
 
 // 主检查。parsed = 模型返回；event = events 表那行。
@@ -32,6 +66,30 @@ export function checkUploadSanity(parsed, event) {
     warnings.push({
       code: 'artist_mismatch',
       message: `图上写的是「${p.artist_hint}」，当前场次是「${event?.artist}」。可能选错演唱会或传错图。`,
+    })
+  }
+
+  if (!placeMatches(p.city_hint, event?.city, { city: true })) {
+    warnings.push({
+      code: 'city_mismatch',
+      message: `图上写的城市是「${p.city_hint}」，当前场次城市是「${event?.city}」。可能选错演唱会或传错图。`,
+    })
+  }
+
+  if (!placeMatches(p.venue_hint, event?.venue)) {
+    warnings.push({
+      code: 'venue_mismatch',
+      message: `图上写的场馆是「${p.venue_hint}」，当前场次场馆是「${event?.venue}」。可能选错演唱会或传错图。`,
+    })
+  }
+
+  const parsedDates = dateKeys(rows.map((r) => r.show_date ?? r.date))
+  const eventDates = dateKeys(String(event?.show_dates || '').split(/[,，、;；\s]+/))
+  const conflictingDates = [...parsedDates].filter((d) => !eventDates.has(d))
+  if (eventDates.size && conflictingDates.length) {
+    warnings.push({
+      code: 'show_date_mismatch',
+      message: `报价表演出日期「${conflictingDates.join('、')}」不在当前场次日期「${[...eventDates].join('、')}」中。可能选错演唱会或传错图。`,
     })
   }
 

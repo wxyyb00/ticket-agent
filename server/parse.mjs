@@ -5,6 +5,7 @@
 //    海报解析(POSTER_SYSTEM)行少、仍保留 source_excerpt 溯源；bbox 本就因 qwen 定位不准早已弃用。
 import { chat, config } from './llm.mjs'
 import { sanitizeListingFacePrice } from './lib/normalize.mjs'
+import { callParseProxy, proxyUrl } from './lib/parseProxy.mjs'
 
 // qwen-vl 是否支持 response_format=json_object 未知；首次因它报错就关掉，避免每张图都白试一次。
 let jsonModeSupported = true
@@ -20,16 +21,16 @@ const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会
 输出格式：
 {
   "doc_type": "这张图/这段文本到底是什么。只能填以下之一：ticket_table（黄牛/代理的座位报价表）| poster（官方购票海报/票档图，画的是座位图和票价，不是逐座位报价）| other（跟演唱会票务无关，如聊天记录、风景照、菜单、表情包等）",
-  "artist_hint": "图上若出现艺人/团体/巡演名（标题、水印、群名里），原样返回，如 'TXT'、'PLAVE'；看不出填 null。**不要猜**，只回你真的在图上看到的",
+  "artist_hint": "图上/文本中若出现艺人/团体/巡演名（标题、水印、群名、开头几行里），原样返回，如 'TXT'、'PLAVE'；看不出填 null。**不要猜**，只回你真的看到的",
   "seller_label": "表格标题/群名/昵称，如 'PPW曼谷'，没有则 null",
   "header_color": "表头/标题栏的主色，如 '粉色'、'蓝色'、'橙色'（同名不同色是不同的表，帮用户区分），看不出填 null",
-  "quote_date": "若图上（角落/标题/水印）写了这批报价的日期，原样返回如 '8.15' 或 '2026.8.15'；没有则 null。注意这是**报价日期**，不是演出日期(show_date)",
+  "quote_date": "若图上/文本里（角落/标题/水印/开头）写了这批报价的日期，原样返回如 '8.15' 或 '2026.8.15'；没有则 null。注意这是**报价日期**，不是演出日期(show_date)",
   "listings": [
     {
       "show_date": "该行日期，原样如 '8.21' 或 '8月21日'，没有则 null",
       "section": "区域/分区代码，如 'A2'、'SM'、'R'，没有则 null",
       "row": "排/行的原始写法，如 'AH'、'B'、'前5排'，没有则 null",
-      "seat_no": "座位号原样（含打码），如 '1X'，没有则 null",
+      "seat_no": "座位号原样（含打码），如 '1X'；若另有一列单独给出掩码位的取值范围，合并写成 '1X(7-9)'；没有则 null",
       "quantity": "张数/连坐数，纯数字，如 2；没有则 null",
       "face_price": "票面/票价原价数字，如 7900；没有则 null",
       "price": "售价/金额/价格数字（人民币），如 12500；'sold'/'已出' 则填 null",
@@ -41,12 +42,26 @@ const SYSTEM = `你是演唱会黄牛/代理票务表格的解析器。用户会
 }
 
 规则：
-- 顶层必须额外返回 city_hint 和 venue_hint：只抄图中明确出现的演出城市、场馆原文；
-  看不出就填 null。不要从用户提供的“本场演唱会背景”复制或猜测，这两个字段专门用于传错图校验。
+- 顶层必须额外返回 city_hint 和 venue_hint：只抄**图中/文本中**明确出现的演出城市、场馆原文；
+  看不出就填 null。不要从用户提供的“本场演唱会背景”复制或猜测，这两个字段专门用于传错图/传错场次校验。
+  ⚠️ 粘贴的文本同样要填这三个 hint（artist_hint / city_hint / venue_hint）——
+  用户可能把 A 团的报价粘进了 B 团的场次，这三个字段是唯一的拦截依据。
 - **只抽真实数据行**。跳过标题行、表头行、以及"日期分界线/8月22日"这类分隔行、底部说明("售出不退换"等)。
 - 一行一条，逐行抽全，不遗漏、不编造。
 - source_excerpt 必须是原文真实存在的片段，供用户溯源核对，绝不能杜撰。
 - 注意有些黄牛表会把楼层写在“区域”列（如 1F/2F/FLOOR），把真正的区域和排写在“位置”列（如 C2区1排）。此时 section 必须填真正区域 C2，row 填 1排；不要把 1F 当成 section。
+- **按语义填字段，不要照搬列的排布**。不同黄牛的列名千奇百怪，判断依据是**内容形态**而不是列标题：
+  · section = 能在座位图上定位到一个区块的代号（A2 / SM / F7 / 101 / 라 …）。
+    **不含**“区/区域/区域号”这类说明词，**更不含**排号和座位号。
+  · row = 排（多带“排/列/Row/R”，也可能是纯字母排如 AH）。
+  · seat_no = 座位号（多带“号/座/Seat”，或带掩码如 1X、12*）。
+- **⚠️ 区、排、座位挤在同一列时（列名可能叫「虚拟位置」「位置」「座位信息」…）：
+  不要自己拆，把该单元格的原文【整段照抄】进 section，row 留 null。**
+  后端有确定性规则会拆，比你猜边界准。实测你拆会丢掉区名（如把「라 区域 1 排 1X」拆成
+  section=「区域1」，韩文区名 라 整个丢了）——照抄反而不会错。
+  ⚠️ **即使位置列被你照抄进了 section，只要另有一列给出座位号的取值范围
+  （「0-3」「(7-9)」这类纯数字范围），仍然要把它填进 seat_no** —— 后端会把它和照抄串里的
+  掩码（X / 1X）合并成完整座位号。❌ 绝不要把这种范围当成排号或张数。
 - **不要输出 source_bbox 字段**：图片表格逐行定位本就不准，省掉它把输出长度让给多放几行（溯源靠 source_excerpt 高亮即可）。
 - 数字只保留数值，去掉货币符号/逗号。
 - **只有一个金额列/一个可见金额时，它是人民币售价 price，face_price 必须填 null**。
@@ -134,6 +149,10 @@ function finalizeParsedListings(value, partial = false) {
 // input: { imageDataUrl?, text?, eventContext? }
 // 返回 { seller_label, listings: [...] }（listings 为模型原始抽取，未归一化）
 export async function parseListings({ imageDataUrl, text, eventContext = '' }) {
+  // 配了代理就把「调模型」外包出去（用户无需自备 Key）。归一化/入库仍在本机做。
+  if (proxyUrl()) {
+    return callParseProxy('table', { images: imageDataUrl ? [imageDataUrl] : [], text, eventContext })
+  }
   const model = config.PARSE_MODEL
   const hint = eventContext ? `\n（本场演唱会背景：${eventContext}）` : ''
 
@@ -235,6 +254,7 @@ const POSTER_SYSTEM = `你是演唱会**官方购票海报/票档图**的解析�
 export async function parsePoster({ imageDataUrls, imageDataUrl, eventContext = '', model } = {}) {
   const urls = imageDataUrls?.length ? imageDataUrls : (imageDataUrl ? [imageDataUrl] : [])
   if (!urls.length) throw new Error('parsePoster: 未提供海报图片')
+  if (proxyUrl()) return callParseProxy('poster', { images: urls, eventContext })
   const hint = eventContext ? `（本场演唱会背景：${eventContext}）` : ''
   const many = urls.length > 1
     ? `请综合以下 ${urls.length} 张图（同一场演出，座位分布与价格图例可能分散在不同图上）解析票档与各区原价。${hint}`

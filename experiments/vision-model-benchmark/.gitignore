@@ -1,0 +1,6 @@
+# 真实截图和模型输出包含个人票务数据，不入库。
+samples/*
+!samples/.gitkeep
+results/*
+!results/.gitkeep
+groundtruth.local.json

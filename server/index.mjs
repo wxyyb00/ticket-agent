@@ -13,7 +13,7 @@ import { config } from './llm.mjs'
 import { parseListings, parsePoster } from './parse.mjs'
 import { normalizeListing, inferSectionType, normalizeSection, splitSections, parsePrice, positionKey } from './lib/normalize.mjs'
 import { fingerprint } from './lib/fingerprint.mjs'
-import { rankListings, attachTierCandidates } from './lib/rank.mjs'
+import { rankListings, attachTierCandidates, RANK_MODES, DEFAULT_RANK_MODE } from './lib/rank.mjs'
 import { attachFace } from './lib/markup.mjs'
 import { computeEventInfoFill, isCurrencyCode } from './lib/eventinfo.mjs'
 import { dedupeSourcesByUpload, buildPositionTrack } from './lib/track.mjs'
@@ -23,9 +23,12 @@ import { checkUploadSanity, checkPosterSanity } from './lib/validate.mjs'
 // 这几类海报问题要拦下来问用户，且**期间不补全 events 基本信息**
 const POSTER_BLOCKING = new Set(['not_poster', 'is_ticket_table', 'artist_mismatch'])
 import { deleteEventCascade } from './lib/deleteEvent.mjs'
+import { createJobStore } from './lib/jobs.mjs'
 import { COOKIE_NAME, tokenFor, checkToken, parseCookie, createRateLimiter } from './lib/auth.mjs'
 
 const app = express()
+// 海报解析的后台任务登记簿（内存态；重启会丢进行中的任务，图已落盘可重解析）
+const parseJobs = createJobStore()
 app.set('trust proxy', true)   // 经 Cloudflare 隧道时拿真实客户端 IP（仅用于登录限速）
 app.use(express.json({ limit: '30mb' }))
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } })
@@ -179,15 +182,42 @@ function fillEventInfoFromPoster(eventId, info) {
 // ── 官方海报（功能0，可选）──────────────────────────
 // 解析海报 → 票档原价表（未入库，交前端确认）
 // 海报可能分散在多张图（座位图 + 单独价格表），一次全收、合并分析。
+// ⚠️ 海报解析实测 85s(qwen) ~ 554s(豆包) → **异步**：先落盘存图、立刻返回 job_id，
+// 后台慢慢解析，前端轮询 /api/parse-jobs/:id。用户不必干等，可以照常去传报价表。
 app.post('/api/parse-poster', upload.array('image'), async (req, res) => {
+  const eventId = Number(req.body.event_id)
+  if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
+  const files = req.files || []
+  if (!files.length) return res.status(400).json({ error: '请上传海报图片(field: image)' })
+
+  // 存图是快的，先做完 → 前端马上能显示缩略图
+  const rows = files.map((f) => saveImageUpload(eventId, f, 'poster'))
+  const imageDataUrls = files.map((f) => `data:${f.mimetype};base64,${f.buffer.toString('base64')}`)
+  const posterUploads = rows.map((r) => ({ id: r.id, file_url: fileUrlOf(r) }))
+  // meta 带上缩略图：用户切页面再回来时要能立刻看到「这批图正在解析」，而不是白等
+  const job = parseJobs.create({ kind: 'poster', event_id: eventId, meta: { poster_uploads: posterUploads } })
+
+  res.status(202).json({
+    job_id: job.id,
+    poster_upload_id: rows[0].id,
+    poster_uploads: posterUploads,
+    file_url: fileUrlOf(rows[0]),
+  })
+
+  // 响应已发出，后面全在后台跑；任何异常都只能记进 job，不能再动 res。
+  runPosterJob(job.id, { eventId, imageDataUrls, eventContext: req.body.eventContext || '', rows })
+})
+
+// 后台执行海报解析并把结果结算进 job。**不 throw**——调用方不 await。
+async function runPosterJob(jobId, { eventId, imageDataUrls, eventContext, rows }) {
   try {
-    const eventId = Number(req.body.event_id)
-    if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
-    const files = req.files || []
-    if (!files.length) return res.status(400).json({ error: '请上传海报图片(field: image)' })
-    const rows = files.map((f) => saveImageUpload(eventId, f, 'poster'))
-    const imageDataUrls = files.map((f) => `data:${f.mimetype};base64,${f.buffer.toString('base64')}`)
-    const parsed = await parsePoster({ imageDataUrls, eventContext: req.body.eventContext || '', model: config.POSTER_MODEL })
+    const parsed = await parsePoster({ imageDataUrls, eventContext, model: config.POSTER_MODEL })
+
+    // 用户中途点了「取消解析」→ 结果作废，并清掉这批已落盘的海报图。
+    // ⚠️ 必须在 fillEventInfoFromPoster 之前判：那一步会把海报读到的场馆/日期写进 events，
+    // 取消了还写就等于用一张用户已经不要的图改了这场的基本信息。
+    if (parseJobs.isCancelled(jobId)) { for (const r of rows) dropUpload(r); return }
+
     const { event_info, legend, price_tiers } = parsed
 
     // 兜底：传错团/传错图/读不出价 → 只警告不拦截，交前端问用户
@@ -218,7 +248,7 @@ app.post('/api/parse-poster', upload.array('image'), async (req, res) => {
       return secs.map((s) => ({ ...base, section: s, section_type: t.section_type || inferSectionType(s) }))
     })
     // 溯源锚点取第一张（简化；确认页会展示全部缩略图供对照）
-    res.json({
+    parseJobs.succeed(jobId, {
       poster_upload_id: rows[0].id,
       poster_uploads: rows.map((r) => ({ id: r.id, file_url: fileUrlOf(r) })),
       file_url: fileUrlOf(rows[0]),
@@ -231,8 +261,35 @@ app.post('/api/parse-poster', upload.array('image'), async (req, res) => {
     })
   } catch (err) {
     console.error('[parse-poster] failed:', err)
-    res.status(502).json({ error: `海报解析失败：${err.message}`, raw: err.raw })
+    parseJobs.fail(jobId, new Error(`海报解析失败：${err.message}`), err.raw)
   }
+}
+
+// 轮询单个任务。pending 时前端继续等；done 时 result 就是原先同步版的响应体。
+app.get('/api/parse-jobs/:id', (req, res) => {
+  const job = parseJobs.get(req.params.id)
+  if (!job) return res.status(404).json({ error: '任务不存在或已过期（server 重启会丢失进行中的任务，重新解析即可）' })
+  res.json(job)
+})
+
+// 领取解析结果（一次性）。前端入库前必须先拿到 ok:true，避免「当次轮询」与
+// 「切场/刷新后捡回」两条路重复写入同一张表的报价。
+app.post('/api/parse-jobs/:id/claim', (req, res) => {
+  res.json({ ok: parseJobs.claim(req.params.id) })
+})
+
+// 取消解析。模型请求停不掉，但结果会被丢弃、已落盘的图会清掉（见 runTableJob）。
+app.delete('/api/parse-jobs/:id', (req, res) => {
+  const job = parseJobs.cancel(req.params.id)
+  if (!job) return res.status(404).json({ error: '任务不存在或已结束' })
+  res.json(job)
+})
+
+// 按场次列任务：用户中途离开海报流程再回来时，用它捡回还在跑/已跑完的解析。
+app.get('/api/parse-jobs', (req, res) => {
+  const eventId = Number(req.query.event_id)
+  if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
+  res.json(parseJobs.listByEvent(eventId))
 })
 
 // 确认写入 event_tiers（先清掉该 event 旧的，再整表写入）
@@ -261,7 +318,11 @@ app.post('/api/event-tiers/confirm', (req, res) => {
       ins.run(
         Number(event_id), t.tier_name ?? null,
         t.section_type || inferSectionType(sec), sec,
-        parsePrice(t.face_price), t.currency || 'CNY', poster_upload_id ?? null, t.source_excerpt ?? null
+        parsePrice(t.face_price), t.currency || 'CNY',
+        // 每条自带的溯源优先：概览页「校对档位」是把**已入库**的档整表重写回来，
+        // 若只认顶层参数，校对一次就把各档到海报的关联抹平了。
+        t.poster_upload_id ?? poster_upload_id ?? null,
+        t.source_excerpt ?? null
       )
       n++
     }
@@ -283,7 +344,21 @@ app.get('/api/face-check', (req, res) => {
   if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
   const listings = db.prepare('SELECT id, upload_id, section, price, face_price, seller_label, source_excerpt, source_bbox FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(eventId)
   const tiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(eventId)
-  res.json({ suggestions: compareFaces(listings, tiers) })
+  const ignored = db.prepare('SELECT section FROM face_check_ignored WHERE event_id=?').all(eventId).map((r) => r.section)
+  res.json({ suggestions: compareFaces(listings, tiers, ignored) })
+})
+
+// 「✕ 删除」一条校对建议 = 记一笔忽略。建议是实时算出来的、没有实体行可删，
+// 所以只能记「别再提示这个区」。不动 listings、不动 event_tiers —— 纯粹是提示层面的取舍。
+app.post('/api/face-check/ignore', (req, res) => {
+  const { event_id, section } = req.body || {}
+  const sec = normalizeSection(section)
+  if (!event_id || !sec) return res.status(400).json({ error: 'event_id / section 必填' })
+  db.prepare('INSERT OR IGNORE INTO face_check_ignored (event_id, section) VALUES (?,?)').run(Number(event_id), sec)
+  const listings = db.prepare('SELECT id, upload_id, section, price, face_price, seller_label, source_excerpt, source_bbox FROM listings WHERE event_id=? AND face_price IS NOT NULL').all(Number(event_id))
+  const tiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(Number(event_id))
+  const ignored = db.prepare('SELECT section FROM face_check_ignored WHERE event_id=?').all(Number(event_id)).map((r) => r.section)
+  res.json({ ok: true, suggestions: compareFaces(listings, tiers, ignored) })
 })
 
 // 采纳建议:改/补 event_tiers 的原价。只允许显式列出的 {section, face_price} 对。
@@ -382,60 +457,75 @@ app.get('/api/event-posters', (req, res) => {
 
 // ── 解析 /api/parse ──────────────────────────────────
 // multipart: field 'image' + event_id [+ eventContext]；或 JSON: { event_id, text, eventContext }
+// ⚠️ 和海报一样改成**异步**：长表实测 184s(qwen3-vl-flash) ~ 400s(豆包)。
+// 先落盘存图、立刻返回 job_id，后台慢慢解析，前端轮询。
 app.post('/api/parse', upload.single('image'), async (req, res) => {
+  const eventId = Number(req.body.event_id)
+  if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
+  const eventContext = req.body.eventContext || ''
+
+  let uploadRow
+  if (req.file) {
+    // 原图立即落盘（溯源永久留存）
+    uploadRow = saveImageUpload(eventId, req.file, 'image')
+  } else if (req.body.text) {
+    const info = db.prepare(
+      'INSERT INTO uploads (event_id, source_type, raw_text) VALUES (?,?,?)'
+    ).run(eventId, 'text', req.body.text)
+    uploadRow = db.prepare('SELECT * FROM uploads WHERE id=?').get(info.lastInsertRowid)
+  } else {
+    return res.status(400).json({ error: '请提供 image 或 text' })
+  }
+
+  const job = parseJobs.create({ kind: 'table', event_id: eventId, meta: { upload_id: uploadRow.id } })
+  res.status(202).json({
+    job_id: job.id,
+    upload_id: uploadRow.id,
+    source_type: uploadRow.source_type,
+    file_url: fileUrlOf(uploadRow),
+  })
+
+  const dataUrl = req.file ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` : null
+  runTableJob(job.id, { eventId, eventContext, uploadRow, dataUrl, text: req.body.text })
+})
+
+// 删掉一条已落盘但不要了的 upload（取消解析时用）。不清就会在上传历史里留 0 报价的空记录。
+function dropUpload(uploadRow) {
+  if (!uploadRow) return
   try {
-    const eventId = Number(req.body.event_id)
-    if (!eventId) return res.status(400).json({ error: 'event_id 必填' })
-    const eventContext = req.body.eventContext || ''
+    db.prepare('DELETE FROM listings WHERE upload_id=?').run(uploadRow.id)
+    db.prepare('DELETE FROM uploads WHERE id=?').run(uploadRow.id)
+    if (uploadRow.file_path) fs.unlinkSync(path.join(UPLOAD_DIR, uploadRow.file_path))
+  } catch { /* 已经不在就算了 */ }
+}
 
-    let uploadRow, parsed
-    // 用户在前端点了「取消解析」→ 连接断开。upload 行是在调模型**之前**建的，
-    // 不清掉就会在上传历史里留一条 0 报价的空记录。
-    let clientGone = false
-    res.on('close', () => {
-      if (res.writableFinished) return          // 正常响应完毕，不是取消
-      clientGone = true
-      if (uploadRow) {
-        try {
-          db.prepare('DELETE FROM listings WHERE upload_id=?').run(uploadRow.id)
-          db.prepare('DELETE FROM uploads WHERE id=?').run(uploadRow.id)
-          if (uploadRow.file_path) fs.unlinkSync(path.join(UPLOAD_DIR, uploadRow.file_path))
-        } catch { /* 已经不在就算了 */ }
-      }
-    })
+// 后台执行报价表解析。**不 throw**——调用方不 await。
+async function runTableJob(jobId, { eventId, eventContext, uploadRow, dataUrl, text }) {
+  try {
+    const parsed = dataUrl
+      ? await parseListings({ imageDataUrl: dataUrl, eventContext })
+      : await parseListings({ text, eventContext })
 
-    if (req.file) {
-      // 原图立即落盘（溯源永久留存）
-      uploadRow = saveImageUpload(eventId, req.file, 'image')
-      const dataUrl = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`
-      parsed = await parseListings({ imageDataUrl: dataUrl, eventContext })
-    } else if (req.body.text) {
-      const info = db.prepare(
-        'INSERT INTO uploads (event_id, source_type, raw_text) VALUES (?,?,?)'
-      ).run(eventId, 'text', req.body.text)
-      uploadRow = db.prepare('SELECT * FROM uploads WHERE id=?').get(info.lastInsertRowid)
-      parsed = await parseListings({ text: req.body.text, eventContext })
-    } else {
-      return res.status(400).json({ error: '请提供 image 或 text' })
-    }
+    // 用户中途点了「取消解析」→ 结果作废，并清掉已落盘的 upload 行
+    if (parseJobs.isCancelled(jobId)) { dropUpload(uploadRow); return }
 
     const rows = parsed.listings.map((l) =>
       enrich(normalizeListing({ ...l, seller_label: l.seller_label ?? parsed.seller_label }))
     )
-    if (clientGone) return   // 用户已取消，上面的 res.on('close') 已清掉 upload 行
 
     // 来源标签建议：卖家名 +（表头颜色，帮区分同名不同色的表）
     const suggestedSeller = [parsed.seller_label, parsed.header_color && `(${parsed.header_color}表)`]
       .filter(Boolean).join('')
     // 兜底：传错团/传错图/一行没读出来 → 只警告不拦截，交用户定夺
     const ev = db.prepare('SELECT * FROM events WHERE id=?').get(eventId)
-    const sanity = checkUploadSanity(parsed, ev)
+    // 传归一化后的行：打包列检查必须看拆完的结果（见 validate.mjs 注释）
+    const sanity = checkUploadSanity(parsed, ev, rows)
     // 截断救回的部分结果:非阻塞警告(不在前端 BLOCKING 里)→ 照常进确认页,只提示可能不全。
     if (parsed.partial) sanity.warnings.push({
       code: 'partial',
       message: '这张表可能没读全（内容太长被截断，已保留能读到的部分），建议重传这张核对。',
     })
-    res.json({
+    parseJobs.succeed(jobId, {
       upload_id: uploadRow.id,
       source_type: uploadRow.source_type,
       file_url: fileUrlOf(uploadRow),
@@ -453,9 +543,11 @@ app.post('/api/parse', upload.single('image'), async (req, res) => {
     })
   } catch (err) {
     console.error('[parse] failed:', err)
-    res.status(502).json({ error: `解析失败：${err.message}`, raw: err.raw })
+    // 解析失败的图不该留在上传历史里当 0 报价记录
+    dropUpload(uploadRow)
+    parseJobs.fail(jobId, new Error(`解析失败：${err.message}`), err.raw)
   }
-})
+}
 
 // 报价日期 → captured_at（可排序 datetime 形状）。无则用当下。
 function capturedAtFrom(quoteDate) {
@@ -505,9 +597,11 @@ app.post('/api/listings/confirm', (req, res) => {
   // 只对 tiers 里**还没有**的区、且**≥2 条报价一致**的自动填，标 provisional=1，
   // 概览页一眼确认即可。绝不覆盖已存在的档(海报确认/手动)；孤证走 face-check 存疑建议。
   let seeded = 0
-  const withFace = db.prepare("SELECT section, price, face_price, source_excerpt FROM listings WHERE event_id=? AND face_price IS NOT NULL AND section_scope='exact'").all(event_id)
+  // ⚠️ 不再只取有原价的行：没有原价的区**也要建档**（只建区、价留空），
+  // 否则用户在报价表里见过的区在许愿池/票价种类里根本找不到。
+  const quoteRows = db.prepare("SELECT section, price, face_price, source_excerpt FROM listings WHERE event_id=? AND section_scope='exact'").all(event_id)
   const curTiers = db.prepare('SELECT section, face_price FROM event_tiers WHERE event_id=?').all(event_id)
-  const seeds = autoSeedFaces(withFace, curTiers)
+  const seeds = autoSeedFaces(quoteRows, curTiers)
   if (seeds.length) {
     const cur = db.prepare('SELECT face_currency FROM events WHERE id=?').get(event_id)?.face_currency || 'CNY'
     const insTier = db.prepare(`INSERT INTO event_tiers
@@ -515,7 +609,9 @@ app.post('/api/listings/confirm', (req, res) => {
       VALUES (?,?,?,?,?,?,?,1)`)
     for (const s of seeds) {
       insTier.run(event_id, null, inferSectionType(s.section), s.section, s.face_price, cur,
-        `自动·来自报价截图(${s.votes} 条一致)`)
+        s.face_price == null
+          ? '自动·报价截图里出现过这个区（原价待补）'
+          : `自动·来自报价截图(${s.votes} 条一致)`)
       seeded++
     }
   }
@@ -707,7 +803,7 @@ function faceLookup(eventId) {
 }
 // ── 排序 /api/rank ───────────────────────────────────
 app.post('/api/rank', (req, res) => {
-  const { event_id, budget, tiers, show_date } = req.body || {}
+  const { event_id, budget, tiers, show_date, mode } = req.body || {}
   if (!event_id) return res.status(400).json({ error: 'event_id 必填' })
   const ev = db.prepare('SELECT face_fx_to_cny FROM events WHERE id=?').get(Number(event_id))
   const fx = ev?.face_fx_to_cny ?? 1
@@ -716,6 +812,8 @@ app.post('/api/rank', (req, res) => {
   const result = rankListings(listings, {
     budget: budget == null ? Infinity : Number(budget),
     tiers: Array.isArray(tiers) ? tiers : [],
+    // 未知模式回落默认，别让脏参数改变排序（涉钱结论要可预期）
+    mode: RANK_MODES.some((m) => m.id === mode) ? mode : DEFAULT_RANK_MODE,
   })
   const faces = faceLookup(Number(event_id))
   const anyFace = faces.size > 0 || listings.some((l) => l.face_price != null)

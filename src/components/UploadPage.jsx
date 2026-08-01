@@ -1,5 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
-import { parseImage, parseText, confirmListings, listUploads, patchUpload, deleteUpload, ABORTED } from '../api.js'
+import { parseImageJob, parseTextJob, cancelParseJob, claimParseJob, listParseJobs, confirmListings, listUploads, patchUpload, deleteUpload, ABORTED } from '../api.js'
+import ParseProgress from './ParseProgress.jsx'
+import { pollUntilSettled } from '../lib/pollParseJob.js'
 import SourceThumb from './SourceThumb.jsx'
 import UploadEditor from './UploadEditor.jsx'
 import { isNearDuplicate } from '../../server/lib/track.mjs'
@@ -49,8 +51,15 @@ export default function UploadPage({ event, hasKey }) {
   const [sellerDraft, setSellerDraft] = useState('')
   const [sellerSaving, setSellerSaving] = useState(false)
   const fileRef = useRef()
-  const abortRef = useRef(null)    // 当前这张的 AbortController
-  const cancelRef = useRef(false)  // 用户已点取消 → 循环不再往下走
+  const jobRef = useRef(null)      // 当前这张的后台任务 id（供取消）
+  const [waited, setWaited] = useState(0)   // 当前这张已等秒数，喂进度条
+  const cancelRef = useRef(false)  // 用户已点取消 → 队列不再往下走
+  // 解析队列：解析在后台跑，所以期间还能继续拖新图进来，worker 会顺手处理掉
+  const queueRef = useRef([])
+  const doneRef = useRef(0)
+  const runningRef = useRef(false)
+  // 正在解析中的 upload id：这些不能被当成「解析未完成」的孤儿标记出来
+  const [parsingUploadIds, setParsingUploadIds] = useState(() => new Set())
 
   const ctx = [
     `艺人：${event.artist}`,
@@ -59,13 +68,93 @@ export default function UploadPage({ event, hasKey }) {
     event.show_dates && `演出日期：${event.show_dates}`,
   ].filter(Boolean).join('；')
   const loadUploads = () => listUploads(event.id).then(setUploads).catch(() => setUploads([]))
-  useEffect(() => { loadUploads() }, [event.id])
+  useEffect(() => { loadUploads(); recoverJobs() }, [event.id])
+
+  // ⚠️ 修复「切场/刷新后图片入库但显示未命名来源」：
+  // 报价入库是**前端拿到解析结果后**才调 confirmListings 的。而图片在提交那一刻就已落盘。
+  // 于是只要前端在解析期间断掉（切演唱会=本组件被 key 卸载、刷新、关标签），
+  // 服务端任务照样跑完，却没人来取结果 → 库里留下一条 0 报价、无卖家名的孤儿上传。
+  // 这里在挂载时把该场次「已完成但没人入库」的任务捡回来补上。
+  async function recoverJobs() {
+    let jobs = []
+    try { jobs = await listParseJobs(event.id) } catch { return }
+    const mine = jobs.filter((j) => j.kind === 'table')
+    let recovered = 0, heldBack = 0
+
+    // ① 结果还在（server 没重启、1 小时内）→ 补入库，用户不丢东西
+    for (const j of mine.filter((x) => x.status === 'done' && x.result?.rows)) {
+      const r = j.result
+      if (blockersOf(r).length) { heldBack++; continue }   // 可疑的仍要人工定夺，别自动入库
+      if (!(await claimOk(j.id))) continue                 // 已经有人入过库了
+      try { await importParsed(r); recovered++ } catch { /* 单条失败不挡其余 */ }
+    }
+
+    // ② 还在跑的任务 → **接上进度并接手入库**。
+    // ⚠️ 不接的话：切到别的演唱会再回来，这一张既没有进度条、又因为 0 报价被标成
+    // 「解析未完成」，用户会以为解析被中断了（实测被这么误判过）。
+    const running = mine.filter((j) => j.status === 'pending')
+    setParsingUploadIds(new Set(running.map((j) => j.meta?.upload_id).filter(Boolean)))
+    if (running.length) resumeRunning(running)
+
+    // ③ 结果没了（server 重启 / 超过保留期）→ 那张图**不该留在库里**当一个 0 报价的来源。
+    // 排除**任何任务引用到的** upload：pending 的还在跑，done 的可能正被另一个实例入库中，
+    // 删了就是把用户刚解析好的东西抹掉。
+    const jobUploadIds = new Set(mine.map((j) => j.meta?.upload_id).filter(Boolean))
+    let ups = []
+    try { ups = await listUploads(event.id) } catch { ups = [] }
+    const dead = ups.filter((u) => !u.seller_label && Number(u.listing_count || 0) === 0 && !jobUploadIds.has(u.id))
+    for (const u of dead) { try { await deleteUpload(u.id) } catch { /* 已经不在就算了 */ } }
+
+    if (recovered || heldBack || dead.length) {
+      await loadUploads()
+      const bits = []
+      if (recovered) bits.push(`已自动补入之前中断的解析结果：${recovered} 张`)
+      if (heldBack) bits.push(`${heldBack} 张有疑问未自动入库，请重传核对`)
+      if (dead.length) bits.push(`⚠️ 有 ${dead.length} 张图上传后解析没走完（多半是 server 重启了），已清理，请重新上传这几张`)
+      setNotice(bits.join('；') + '。')
+    }
+  }
+
+  // 接手还在跑的任务：显示进度，跑完补入库（claim 保证不会和别处重复入库）
+  async function resumeRunning(running) {
+    setBusy(true)
+    setProgress({ done: 0, total: running.length })
+    let n = 0, ok = 0, inserted = 0
+    for (const j of running) {
+      setWaited(0)
+      jobRef.current = j.id
+      const out = await pollUntilSettled(j.id, { onTick: setWaited, shouldStop: () => cancelRef.current })
+      if (out.status === 'done' && out.result?.rows && !blockersOf(out.result).length && await claimOk(j.id)) {
+        try { const p = await importParsed(out.result); inserted += p.inserted; ok++ } catch { /* 不挡其余 */ }
+      }
+      setProgress({ done: ++n, total: running.length })
+    }
+    jobRef.current = null
+    setParsingUploadIds(new Set())
+    setBusy(false); setProgress(null)
+    await loadUploads()
+    if (ok) setNotice(`✓ 之前在后台跑的解析已完成并入库：${ok} 张表 / 共 ${inserted} 条。`)
+  }
+
+
   // 说明：本组件在 App 里按 event.id key，切场=卸载旧实例、挂载新实例 → 解析中(busy)的状态
   // 天然不会串场。**故意不在卸载时 abort**：切场时那张要在后台继续解析、照常入库到原来那场，
   // 别把用户传的图默默丢了（abort 会让它既不出结果也不报错）。已入库的不受影响。
 
   // 把一次解析结果入库，返回 { inserted, seeded }（日期 hint 逐张生效）；不设 notice / 不 loadUploads，交调用方。
   // seeded = 后端从这批报价截图自动建立的「待核对」原价档数（去概览页确认）。
+  // ⚠️ 入库前必须先领取任务（一次性）。结果有两条路能拿到：当次轮询、以及切场/刷新后
+  // 「捡回未入库任务」。两条都跑就会把同一张表的报价**重复入库**（listings 只增不改，很难收拾）。
+  // 领不到就说明已经有人入过库了，直接跳过。
+  // ⚠️ 只有服务端**明确**回 ok:false（=已经有人入过库了）才跳过。
+  // 请求本身失败（网络抖动、服务端版本旧还没这个路由…）一律**放行**：
+  // 少见的重复入库是看得见、可删的；而误跳过是**静默丢掉用户刚解析好的整张表**，糟得多。
+  // （实测踩过：后端没重启、claim 路由 404，于是每张表都被判成"已入库"，全变成 0 报价的孤儿。）
+  async function claimOk(jobId) {
+    if (!jobId) return true            // 没有任务号（老路径/测试）时不拦
+    try { return (await claimParseJob(jobId)).ok !== false } catch { return true }
+  }
+
   async function importParsed(r) {
     // 只在 hint 是真·报价日（不是演出日误判）时才采用它覆盖用户选择
     const hintISO = hintToISO(r.quote_date_hint)
@@ -93,49 +182,74 @@ export default function UploadPage({ event, hasKey }) {
   // partial=大表被截断只救回部分行(非阻塞)：照常入库，但要提示用户这张可能不全、建议重传。
   const isPartial = (r) => (r.warnings || []).some((w) => w.code === 'partial')
 
-  // 一次多张：顺序逐张解析+入库，显示 n/n；单张失败不中断、计入 fail。
+  // 一次多张：**可追加的队列** —— 解析期间还能继续拖新图进来（解析在后台，凭什么不让加）。
+  // 队列顺序处理（并发调模型只会互相拖慢、还容易撞上游限流）；单张失败不中断、计入 fail。
   // 有可疑警告的不自动入库，攒进 held 让用户逐张定夺。
   async function handleImages(fileList) {
     const files = [...(fileList || [])]
     if (!files.length) return
+    queueRef.current.push(...files)
+    setProgress({ done: doneRef.current, total: queueRef.current.length })
+    if (runningRef.current) return          // 已有 worker 在跑 → 它会顺手把新加的处理掉
+    runWorker()
+  }
+
+  async function runWorker() {
+    runningRef.current = true
     setErr(null); setNotice(null); setHeld([]); setBusy(true)
-    setProgress({ done: 0, total: files.length })
     cancelRef.current = false
-    let ok = 0, inserted = 0, seeded = 0, randomTiers = 0, partials = 0, cancelledAt = null
+    doneRef.current = 0
+    const tally = { ok: 0, inserted: 0, seeded: 0, randomTiers: 0, partials: 0 }
     const fails = [], holds = []
-    for (let i = 0; i < files.length; i++) {
-      if (cancelRef.current) { cancelledAt = i; break }   // 上一张结束后用户点了取消
+    let cancelled = false
+
+    while (doneRef.current < queueRef.current.length) {
+      if (cancelRef.current) { cancelled = true; break }
+      const f = queueRef.current[doneRef.current]
       try {
-        const ctl = new AbortController()
-        abortRef.current = ctl                            // 供取消按钮中断这一张
-        const r = await parseImage(files[i], event.id, ctx, ctl.signal)
+        setWaited(0)
+        let myJob = null
+        const r = await parseImageJob(f, event.id, ctx, {
+          onJob: (id) => { jobRef.current = id; myJob = id },   // 供取消按钮中断这一张
+          onTick: setWaited,
+          shouldStop: () => cancelRef.current,
+        })
         const blockers = blockersOf(r)
-        if (blockers.length) holds.push({ name: files[i].name, parsed: r, warnings: blockers })
-        else { const p = await importParsed(r); inserted += p.inserted; seeded += p.seeded; randomTiers += p.randomTiers; ok++; if (isPartial(r)) partials++ }
+        if (blockers.length) holds.push({ name: f.name, parsed: r, warnings: blockers, job_id: myJob })
+        else if (await claimOk(myJob)) {
+          const p = await importParsed(r)
+          tally.inserted += p.inserted; tally.seeded += p.seeded; tally.randomTiers += p.randomTiers
+          tally.ok++; if (isPartial(r)) tally.partials++
+        }
       } catch (e) {
-        if (e?.code === ABORTED) { cancelledAt = i; break }   // 取消不算失败
-        fails.push({ name: files[i].name, message: e.message })   // 保留失败原因，别静默吞掉
+        if (e?.code === ABORTED) { cancelled = true; break }   // 取消不算失败
+        fails.push({ name: f.name, message: e.message })       // 保留失败原因，别静默吞掉
       }
-      setProgress({ done: i + 1, total: files.length })
+      doneRef.current += 1
+      setProgress({ done: doneRef.current, total: queueRef.current.length })
     }
-    abortRef.current = null
+
+    const remaining = queueRef.current.length - doneRef.current
+    queueRef.current = []; doneRef.current = 0
+    jobRef.current = null; runningRef.current = false
     setProgress(null); setBusy(false); setHeld(holds)
     await loadUploads()
     // 已经解析入库的照常保留，只是不再往下做
-    const bits = [`${cancelledAt != null ? '已取消。' : ''}✓ 解析入库 ${ok} 张表 / 共 ${inserted} 条（报价日期 ${quoteDate}）`]
-    if (cancelledAt != null) bits.push(`剩余 ${files.length - cancelledAt} 张未处理`)
+    const bits = [`${cancelled ? '已取消。' : ''}✓ 解析入库 ${tally.ok} 张表 / 共 ${tally.inserted} 条（报价日期 ${quoteDate}）`]
+    if (cancelled && remaining > 0) bits.push(`剩余 ${remaining} 张未处理`)
     if (holds.length) bits.push(`${holds.length} 张有疑问，已暂缓入库（见下方）`)
-    if (partials) bits.push(`⚠️ 其中 ${partials} 张内容太长被截断、可能没读全，建议重传这几张核对`)
+    if (tally.partials) bits.push(`⚠️ 其中 ${tally.partials} 张内容太长被截断、可能没读全，建议重传这几张核对`)
     if (fails.length) bits.push(`${fails.length} 张失败：${fails.map((f) => `${f.name}（${f.message}）`).join('；')}`)
-    if (seeded) bits.push(`已自动建立 ${seeded} 个区的原价（待核对，去「概览」确认）`)
-    if (randomTiers) bits.push(`识别到 ${randomTiers} 条“票面档随机”报价，将按票面价匹配该档所有候选区`)
+    if (tally.seeded) bits.push(`已自动建立 ${tally.seeded} 个区的原价（待核对，去「概览」确认）`)
+    if (tally.randomTiers) bits.push(`识别到 ${tally.randomTiers} 条“票面档随机”报价，将按票面价匹配该档所有候选区`)
     setNotice(bits.join('；') + '。有误的话点下方缩略图纠错。')
   }
 
   // 取消：中断正在传的那一张，并让循环不再往下走
   function cancelParsing() {
     cancelRef.current = true
-    abortRef.current?.abort()
+    // 模型请求停不掉，但后端会丢弃结果并清掉已落盘的图，不留 0 报价的空记录
+    if (jobRef.current) cancelParseJob(jobRef.current).catch(() => {})
   }
 
   // ── 拖拽归类：缩略图拖到另一已有来源分组 → patchUpload 改 seller_label（复用共享 usePointerDrag）──
@@ -174,9 +288,14 @@ export default function UploadPage({ event, hasKey }) {
     if (!text.trim()) return
     setErr(null); setNotice(null); setHeld([]); setBusy(true)
     try {
-      const ctl = new AbortController()
-      abortRef.current = ctl
-      const r = await parseText(text, event.id, ctx, ctl.signal)
+      setWaited(0)
+      let myJob = null
+      const r = await parseTextJob(text, event.id, ctx, {
+        onJob: (id) => { jobRef.current = id; myJob = id },
+        onTick: setWaited,
+        shouldStop: () => cancelRef.current,
+      })
+      await claimOk(myJob)
       const blockers = blockersOf(r)
       if (blockers.length) {
         setHeld([{ name: '粘贴的文本', parsed: r, warnings: blockers }])
@@ -193,7 +312,7 @@ export default function UploadPage({ event, hasKey }) {
     } catch (e) {
       if (e?.code !== ABORTED) setErr(e.message)   // 取消不当作错误
       else setNotice('已取消解析。')
-    } finally { abortRef.current = null; setBusy(false) }
+    } finally { jobRef.current = null; setBusy(false) }
   }
 
   // 用户看过警告后仍确认入库
@@ -223,9 +342,14 @@ export default function UploadPage({ event, hasKey }) {
 
   // 按来源标签分组（同一张表多次上传 = 一组一行）；组内按报价日期(退创建日期)升序，时间序更直观。
   const dateKey = (u) => u.quote_date || u.created_at?.slice(0, 10) || ''
+  // 0 条报价且没有卖家名 = 解析没走完就断了的**孤儿上传**（切场/刷新会造成）。
+  // 单独归一组明说清楚，别让它伪装成一个正常来源混在里面骗人。
+  const ORPHAN = '⚠️ 解析未完成（无报价）'
+  const PARSING = '⏳ 正在解析中'
+  const isOrphan = (u) => !u.seller_label && Number(u.listing_count || 0) === 0 && !parsingUploadIds.has(u.id)
   const groups = {}
   for (const u of uploads) {
-    const key = u.seller_label || '未命名来源'
+    const key = parsingUploadIds.has(u.id) ? PARSING : isOrphan(u) ? ORPHAN : (u.seller_label || '未命名来源')
     ;(groups[key] ||= []).push(u)
   }
   for (const k of Object.keys(groups)) groups[k].sort((a, b) => String(dateKey(a)).localeCompare(String(dateKey(b))))
@@ -267,12 +391,19 @@ export default function UploadPage({ event, hasKey }) {
               onDrop={(e) => { e.preventDefault(); setDrag(false); if (hasKey) handleImages(e.dataTransfer.files) }}>
               {busy ? (
                 <>
-                  <span className="spin" /> {progress ? `解析中 ${progress.done}/${progress.total}…` : '解析并入库中…'}
-                  <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                    单张约需 1 分钟（图片走隧道慢），已入库的不会丢
+                  <div onClick={(e) => e.stopPropagation()}>
+                    <ParseProgress
+                      kind="table"
+                      waited={waited}
+                      label={progress ? `正在解析第 ${progress.done + 1}/${progress.total} 张…` : '正在解析…'}
+                      hint="解析在后台进行，已入库的不会丢。表越长越慢（百来行的表约 3 分钟）。"
+                      onCancel={cancelParsing}
+                    />
                   </div>
-                  <button className="btn sm" style={{ marginTop: 10 }}
-                    onClick={(e) => { e.stopPropagation(); cancelParsing() }}>✕ 取消解析</button>
+                  {/* 解析在后台跑，没理由不让继续加图——点这里/拖进来都会排到队尾 */}
+                  <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+                    ＋ 可以继续拖图进来或点这里选图，会自动排队接着解析
+                  </div>
                 </>
               ) : hasKey ? '把截图拖到这里，或点击选择文件（可多张，解析后自动入库）'
                 : '未配置 API Key，截图解析不可用。可用「粘贴文本」或「手动录入」。'}
@@ -289,6 +420,9 @@ export default function UploadPage({ event, hasKey }) {
               </button>
               <button className="btn" onClick={() => setEditing('new')}>✍️ 手动录入</button>
             </div>
+            {busy && (
+              <ParseProgress kind="table" waited={waited} label="正在解析文本…" onCancel={cancelParsing} />
+            )}
           </>
         )}
         {mode === 'image' && <button className="btn" style={{ marginTop: 10 }} onClick={() => setEditing('new')}>✍️ 手动录入</button>}
@@ -342,6 +476,17 @@ export default function UploadPage({ event, hasKey }) {
                 )}
                 <span className="muted"> · {list.length} 次上传（拖动缩略图可改归属）</span>
               </div>
+              {seller === PARSING && (
+                <div className="muted" style={{ marginBottom: 8, fontSize: 12 }}>
+                  这几张还在后台解析（切走再回来也不会中断），跑完会自动入库并归到对应来源。
+                </div>
+              )}
+              {seller === ORPHAN && (
+                <div className="muted" style={{ marginBottom: 8, fontSize: 12 }}>
+                  这些图已上传但没读出任何报价——多半是解析途中切换了演唱会或刷新了页面。
+                  <b>重新传一次即可</b>；不要的话点缩略图进去删掉。
+                </div>
+              )}
               <div className="thumb-row">
                 {list.map((u) => (
                   <div key={u.id} className={`thumb-cell${thumbDrag.dragging && thumbDrag.dragging.id === u.id ? ' dragging' : ''}`}

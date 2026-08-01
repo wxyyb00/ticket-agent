@@ -12,6 +12,10 @@ function makeDb() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       event_id INTEGER NOT NULL REFERENCES events(id),
       source_type TEXT, file_path TEXT, raw_text TEXT);
+    CREATE TABLE face_check_ignored (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id),
+      section TEXT NOT NULL);
     CREATE TABLE event_tiers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       event_id INTEGER NOT NULL REFERENCES events(id),
@@ -86,4 +90,15 @@ describe('deleteEventCascade 删除整场', () => {
     expect(filesOfEvent(db, 2)).toEqual(['TXT-a.jpg'])
   })
 
+})
+
+describe('新表 face_check_ignored 必须一起级联删（引用 events）', () => {
+  it('删场次后忽略记录不残留，且外键不报错', () => {
+    const db = makeDb()
+    db.exec("INSERT INTO events (artist) VALUES ('A'), ('B')")
+    db.exec("INSERT INTO face_check_ignored (event_id, section) VALUES (1,'F1'), (1,'F2'), (2,'K1')")
+    deleteEventCascade(db, 1)
+    const left = db.prepare('SELECT event_id, section FROM face_check_ignored').all()
+    expect(left).toEqual([{ event_id: 2, section: 'K1' }])   // 只剩别场的
+  })
 })

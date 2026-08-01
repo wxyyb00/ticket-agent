@@ -102,19 +102,30 @@ export function inferSectionType(section) {
 }
 
 // 排名次估计：数字→自身；单字母 A→1…Z→26；双字母 base-26（AA→27, AH→34…）；
-// 中文"前N排/第N排"→取代表名次。给不出→null（仍保留原始 row_label 展示）。
-// 说明：字母排的真实靠前程度依赖场馆排号规则，这里是**尽力估计**，可能不精确。
+// 排号 → 名次（越小越靠前）。给不出→null（仍保留原始 row_label 展示）。
+//
+// 字母排就是**表格列号那套**（维护者确认）：A<B<…<Z<AA<AB<…<AZ<BA<BB<…
+// 即 26 进制、A=1（没有 0）。所以 A=1、Z=26、AA=27、AZ=52、BA=53，可以无限延伸。
+// 这不是"尽力估计"，是确定规则——排序可以放心依赖它。
+function lettersToRank(letters) {
+  let n = 0
+  for (const ch of letters) n = n * 26 + (ch.charCodeAt(0) - 64)
+  return n
+}
+
 export function rowToRank(raw) {
   if (raw == null) return null
   const s = String(raw).trim().toUpperCase()
   if (s === '') return null
   if (/^\d+$/.test(s)) return Number(s)
+  // ⚠️ 字母排要**先于**「排」分支判：真实数据里有 "BF排1x" 这种（BF 是排、1x 是座位号），
+  // 交给下面的 parseRowRange 会把座位号 1 当成排号，把最后一排读成第 1 排。
+  const alpha = s.match(/^([A-Z]+)\s*排?/)
+  if (alpha) return lettersToRank(alpha[1])
   if (/排/.test(s)) {
     const rr = parseRowRange(s)
     return rr.row_from ?? null
   }
-  if (/^[A-Z]$/.test(s)) return s.charCodeAt(0) - 64
-  if (/^[A-Z]{2}$/.test(s)) return (s.charCodeAt(0) - 64) * 26 + (s.charCodeAt(1) - 64)
   return null
 }
 
@@ -216,8 +227,38 @@ export function repairFloorSection(rawSection, rawRow) {
 }
 
 // 把一条原始/半结构化 listing 归一化为标准字段（不改动溯源字段）。
+// 有些表把「区 + 排 + 座位」打包在同一列（列名可能叫「虚拟位置」「位置」「座位信息」…）。
+// prompt 已经要求拆开，但**prompt 约束不可信**（本项目既定判断），这里做一道确定性兜底。
+//
+// 克制原则（同 repairFloorSection）：只在出现「<数字>排」这种**无歧义**结构时才动手。
+// 正常区名不会含「排」字（"前排区" 这类没有数字紧邻，不会命中）。拆不出区名就原样不动，
+// 宁可留着让用户在纠错页改，也不能把好数据搞坏。
+//
+// 实测触发场景：某表的「虚拟位置」列写 `라 区域 2 排 1X`，模型把整段塞进 section，
+// 还把座位号首位 1 当成了排号 → 区、排全错。
+export function unpackSeatText(rawSection, rawRow, rawSeat) {
+  const asIs = { section: rawSection ?? null, row_label: rawRow ?? null, seat_no: rawSeat ?? null }
+  const text = String(rawSection ?? '').trim()
+  const m = text.match(/^(.*?)\s*(\d+)\s*排\s*(.*)$/)
+  if (!m) return asIs
+  // 去掉尾部的「区/區/区域」——那是列里的说明词，不属于区名
+  const sec = m[1].replace(/\s*[区區]域?\s*$/, '').trim()
+  if (!sec) return asIs
+  const seat = m[3].trim()
+  // 掩码座位（1X）常配一列单独的取值范围（(7-9) / 0-3）。模型把范围填在 seat_no 里，
+  // 打包串里则是掩码本身 —— 两个都要，合成 `1X(7-9)` 才是完整座位号。
+  const extra = String(rawSeat ?? '').trim()
+  const isRange = /^\(?\d+\s*[-~至到]\s*\d+\)?$/.test(extra)
+  const seatNo = seat
+    ? (isRange ? `${seat}(${extra.replace(/[()]/g, '')})` : seat)
+    : (extra || null)
+  return { section: sec, row_label: `${m[2]}排`, seat_no: seatNo }
+}
+
 export function normalizeListing(raw) {
-  const repaired = repairFloorSection(raw.section, raw.row_label ?? raw.row ?? raw.row_range)
+  const floorFixed = repairFloorSection(raw.section, raw.row_label ?? raw.row ?? raw.row_range)
+  // 再兜一道「一列打包了区+排+座位」的情况
+  const repaired = { ...floorFixed, ...unpackSeatText(floorFixed.section, floorFixed.row_label, raw.seat_no) }
   const rowLabel = (repaired.row_label ?? '') || null
   const randomBySection = isRandomSection(raw.section)
   const sectionScope = raw.section_scope === SECTION_SCOPE_FACE_TIER_RANDOM || randomBySection
@@ -234,7 +275,7 @@ export function normalizeListing(raw) {
     section_scope: sectionScope,
     row_label: rowLabel ? String(rowLabel).trim() : null,
     row_rank: rowToRank(rowLabel),
-    seat_no: raw.seat_no ?? null,
+    seat_no: repaired.seat_no ?? null,
     quantity: raw.quantity != null ? toNumber(raw.quantity) : null,
     price: parsePrice(priceRaw),
     face_price: reliableFacePrice(raw),

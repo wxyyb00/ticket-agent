@@ -17,14 +17,17 @@ function mode(values) {
 }
 
 /**
- * compareFaces(listings, tiers) → 建议列表(与 tiers 一致的区不出现,无事不扰)。
+ * compareFaces(listings, tiers, ignoredSections) → 建议列表(与 tiers 一致的区不出现,无事不扰)。
  * listings: 带 face_price 的报价行(其余行忽略); tiers: event_tiers 行。
  * 返回 [{ section, quote_face, votes, total, tier_faces, kind, confident, multi_tier, evidence }]
  *  - kind: 'mismatch'(tiers 有该区但原价对不上) | 'missing'(tiers 里没有该区)
  *  - confident: ≥2 条报价同一个值才算建议;孤证仅展示(存疑)
  *  - multi_tier: 该区在 tiers 里有多档价(一区多价,如 VIP/普通同区)——不给一键采纳,提示人工核对
  */
-export function compareFaces(listings, tiers) {
+export function compareFaces(listings, tiers, ignoredSections = []) {
+  // 用户点过「✕ 删除」的区不再提示。建议是实时算的、没有实体行可删，
+  // 所以「删掉」= 记一笔忽略（face_check_ignored 表），这里据此跳过。
+  const ignored = new Set((ignoredSections || []).map((x) => normalizeSection(x)).filter(Boolean))
   const tierFaces = new Map() // section → [face…](可多档)
   for (const t of tiers || []) {
     const section = normalizeSection(t.section)
@@ -44,6 +47,7 @@ export function compareFaces(listings, tiers) {
 
   const out = []
   for (const [section, ls] of bySection) {
+    if (ignored.has(section)) continue
     const m = mode(ls.map((l) => Number(l.face_price)))
     const faces = tierFaces.get(section)
     const hasTier = faces != null && faces.length > 0
@@ -79,8 +83,48 @@ export function compareFaces(listings, tiers) {
  * 用在上传报价时(server/index.mjs /api/listings/confirm)。
  * 返回 [{ section, face_price, votes }]。
  */
+/**
+ * 从报价表反推要往 event_tiers 建哪些档。返回 [{ section, face_price, votes }]。
+ *
+ * 两类：
+ *  1. **有可信原价**（≥2 条报价一致）→ 连原价一起建，标 provisional 待核对。
+ *  2. **报价表压根没有原价列** → **仍然建档，原价留空**。
+ *     出发点：用户可能只传报价、不传海报。这时把区先落进概览，用户只需在【概览】给已有的区
+ *     补上原价即可，省得一个个手敲区号（维护成本）。原价留空不做任何价格断言，
+ *     不违反涉钱 human-in-loop。
+ *     ⚠️ **有原价但只有孤证的不在此列**——那是"有价但不可信"，建了等于把存疑的价写进基准。
+ *     它在校对块里显示存疑，一点「仍采纳」就能建。
+ *
+ * 两类都只针对 tiers 里**还没有**的区，绝不覆盖已存在的档（海报确认/手动）。
+ */
 export function autoSeedFaces(listings, tiers) {
-  return compareFaces(listings, tiers)
+  const known = new Set()
+  for (const t of tiers || []) {
+    const section = normalizeSection(t.section)
+    if (section != null) known.add(section)
+  }
+
+  const priced = compareFaces(listings, tiers)
     .filter((s) => s.kind === 'missing' && s.confident)
     .map((s) => ({ section: s.section, face_price: s.quote_face, votes: s.votes }))
+  const done = new Set(priced.map((s) => s.section))
+
+  // 「压根读不到原价」的区（报价表没有原价列）→ 建空档。
+  // ⚠️ 有原价但只有孤证的**不在此列**：那种是"有价但不可信"，建了等于把存疑的价写进基准；
+  // 它会在校对块显示存疑，一点「仍采纳」就能建，不会丢。
+  const hasFace = new Set()
+  for (const l of listings || []) {
+    if (reliableFacePrice(l) == null) continue
+    const section = normalizeSection(l.section)
+    if (section != null) hasFace.add(section)
+  }
+
+  const bare = []
+  for (const l of listings || []) {
+    const section = normalizeSection(l.section)
+    if (section == null || known.has(section) || done.has(section) || hasFace.has(section)) continue
+    done.add(section)
+    bare.push({ section, face_price: null, votes: 0 })
+  }
+  return [...priced, ...bare]
 }

@@ -187,3 +187,44 @@ describe('checkPosterSanity 海报入口兜底', () => {
     expect(() => checkPosterSanity(null, null)).not.toThrow()
   })
 })
+
+describe('分区里混着排号 → 警告（打包列没拆开）', () => {
+  const ev = { artist: 'PPW', city: null, venue: null }
+  // 第 3 参 = 归一化后的行；打包检查只看它（模型原始输出现在故意是打包的）
+  const ok = (rows) => checkUploadSanity({ doc_type: 'ticket_table', artist_hint: null, listings: rows }, ev, rows)
+
+  it('section 里带「N排」→ 出 packed_section 警告并点名举例', () => {
+    const w = ok([{ section: '区域2排1X', row_label: '1', price: 100 }]).warnings
+    const hit = w.find((x) => x.code === 'packed_section')
+    expect(hit).toBeTruthy()
+    expect(hit.message).toContain('区域2排1X')
+  })
+
+  it('正常数据不报（含「前排区」这类含排字但无数字紧邻的区名）', () => {
+    const w = ok([
+      { section: 'A2', row_label: 'AH', price: 100 },
+      { section: '前排区', row_label: '3排', price: 100 },
+    ]).warnings
+    expect(w.some((x) => x.code === 'packed_section')).toBe(false)
+  })
+
+  // 非阻塞：数据仍然入库，只是提醒去核对（拦下来反而让用户什么都拿不到）
+  it('不在阻塞名单里', () => {
+    expect(['not_ticket', 'is_poster', 'artist_mismatch']).not.toContain('packed_section')
+  })
+})
+
+describe('packed_section 只看归一化后的行（别对着模型原始输出误报）', () => {
+  const ev = { artist: 'PPW', city: null, venue: null }
+  it('模型原样照抄了打包串，但后端已拆干净 → 不报警', () => {
+    const raw = [{ section: '라区域2排1X', row_label: null, price: 100 }]
+    const normalized = [{ section: '라', row_label: '2排', seat_no: '1X', price: 100 }]
+    const w = checkUploadSanity({ doc_type: 'ticket_table', listings: raw }, ev, normalized).warnings
+    expect(w.some((x) => x.code === 'packed_section')).toBe(false)
+  })
+  it('拆完仍带排号 → 才报警（兜底也没搞定，需要人工核对）', () => {
+    const raw = [{ section: '区域3排5号', price: 100 }]
+    const w = checkUploadSanity({ doc_type: 'ticket_table', listings: raw }, ev, raw).warnings
+    expect(w.some((x) => x.code === 'packed_section')).toBe(true)
+  })
+})

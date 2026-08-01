@@ -100,7 +100,7 @@ describe('WishPool 许愿池：顺序即优先级', () => {
     expect(order()).toBe('A2,B1,A1')
   })
 
-  it('把最后一个拖到最前 → 成为首选', () => {
+  it('把最后一个拖到最前 → 成为第1志愿', () => {
     render(<Harness initial={[{ section: 'A1' }, { section: 'A2' }, { section: 'B1' }]} />)
     dragChip(2, 0)
     expect(order()).toBe('B1,A1,A2')

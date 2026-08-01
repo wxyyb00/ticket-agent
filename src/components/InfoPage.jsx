@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
-import { getTiers, getEventPosters, deleteEvent, getFaceCheck, applyFaceFix, reviewTiers, patchTier, deleteTier, addTier } from '../api.js'
+import PosterPanel from './PosterPanel.jsx'
+import TierEditor, { bucketsToTiers, tiersToBuckets } from './TierEditor.jsx'
+import { getTiers, getEventPosters, deleteEvent, deleteUpload, getFaceCheck, applyFaceFix, ignoreFaceSuggestion, reviewTiers, patchTier, deleteTier, addTier, confirmTiers } from '../api.js'
 import { normalizeSection } from '../../server/lib/normalize.mjs'
 import { usePointerDrag } from '../lib/usePointerDrag.js'
 import SourceViewer from './SourceViewer.jsx'
@@ -46,7 +48,7 @@ function TierFormFields({ form, setForm, currency, busy, onSave, onCancel, showS
 }
 
 // 演唱会概览：基本信息 + 票价种类(票种名/颜色/原价/分区) + 座位图海报(可放大) + 删除整场。
-export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
+export default function InfoPage({ event, hasKey, onDeleted, onUpdated }) {
   const [editing, setEditing] = useState(false)
   const [tiers, setTiers] = useState([])
   const [posters, setPosters] = useState([])
@@ -65,11 +67,10 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
   const [tierMsg, setTierMsg] = useState(null)
   const [editTier, setEditTier] = useState(null)   // { id, value } 正在改价的档
   const [busyTier, setBusyTier] = useState(null)   // 正在操作的档 id，或 'all'
-  // 校对档位编辑模式：拖拽改档 / 改名 / 删 / Alt 拖复制 / 校对块「归到某档」
-  const [editingTiers, setEditingTiers] = useState(false)
+  // 校对档位：走共享的 TierEditor（与海报确认页同一套交互）
+  const [editBuckets, setEditBuckets] = useState(null)   // 非 null = 正在校对档位
+  const [savingTiers, setSavingTiers] = useState(false)
   const [tierForm, setTierForm] = useState(null)   // { mode, ids?, section, tier_name, face_price }
-  const [renameId, setRenameId] = useState(null)
-  const [renameVal, setRenameVal] = useState('')
 
   async function doDelete() {
     setDeleting(true); setDelErr(null)
@@ -88,6 +89,17 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
       const [t, fc] = await Promise.all([getTiers(event.id), getFaceCheck(event.id)])
       setTiers(t); setFaceSug(fc.suggestions || [])
     } catch (e) { setFaceMsg(`采纳失败：${e.message}`) } finally { setApplying(null) }
+  }
+
+  // 删掉一条校对建议：建议是实时算出来的、没有实体行可删，所以记一笔「别再提示这个区」。
+  // ⚠️ 不动 listings、不动 event_tiers —— 纯粹是提示层面的取舍，用户随时能靠重新上传再看到。
+  async function dismissFace(s) {
+    setApplying(s.section); setFaceMsg(null)
+    try {
+      const r = await ignoreFaceSuggestion(event.id, s.section)
+      setFaceSug(r.suggestions || [])
+      setFaceMsg(`✓ 已忽略 ${s.section} 的这条建议（原价和报价都没动）`)
+    } catch (e) { setFaceMsg(`忽略失败：${e.message}`) } finally { setApplying(null) }
   }
 
   // 待核对原价：全部确认 / 逐个确认 / 改价 / 删除。fn 返回 ok 提示文案（可空），改完重拉 tiers。
@@ -110,33 +122,41 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
   const removeOneTier = (t) => runTier(t.id, async () => { await deleteTier(t.id); return `✓ 已删 ${t.section}` })
   const saveTierEdit = () => { const t = editTier; runTier(t.id, async () => { await patchTier(t.id, { face_price: t.value }); setEditTier(null) }) }
 
-  // ── 校对档位（3a 拖拽改档 / 改名 / 删，3b 归到某档）──────────────────
-  // 拖 chip 到某档：改这条 tier 的原价+票种；Alt 拖 = 复制一条（一区多价）。
-  function onTierDrop(data, overIdx, e) {
-    const target = buildTierBuckets(tiers)[overIdx]
-    if (!target) return
-    if (!e?.altKey && data.fromKey === overIdx) return   // 拖回原档且非复制 → 无操作
-    const face_price = target.price === '—' ? null : target.price
-    const tier_name = target.name === '—' ? null : target.name
-    runTier(data.id, async () => {
-      if (e?.altKey) { await addTier({ event_id: event.id, section: data.section, face_price, tier_name }); return `✓ 复制 ${data.section} 到 ${target.name}` }
-      await patchTier(data.id, { face_price, tier_name }); return `✓ ${data.section} → ${target.name}`
-    })
+  // ── 校对档位：与海报确认页**同一套**编辑器（TierEditor）────────────────
+  // 用户脑子里只有一件事「这个区应该是哪个价」，不该因为数据来路不同就学两遍操作。
+  const UNFILED = '待归档'
+  function beginTierEdit() {
+    setTierMsg(null)
+    const bs = tiersToBuckets(tiers)
+    // 报价表里出现、但压根没有原价档的区（faceCheck 的 missing）单独成一桶，
+    // 让用户直接拖进正确的档 —— 这就是原来「归到某档 ▾」下拉在干的事，但更直观。
+    const missing = faceSug.filter((x) => x.kind === 'missing').map((x) => x.section)
+    const known = new Set(bs.flatMap((b) => b.sections))
+    const unfiled = missing.filter((sec) => !known.has(sec))
+    if (unfiled.length) {
+      bs.push({ name: UNFILED, color: '', price: '', sections: unfiled, source_excerpt: '报价表里出现但没有原价', provisional: true })
+    }
+    setEditBuckets(bs)
   }
-  const tierDrag = usePointerDrag({ onDrop: onTierDrop })
 
-  const startRename = (t) => { if (tierDrag.justDragged()) return; setRenameId(t.id); setRenameVal(t.section) }
-  function commitRename(t) {
-    const val = normalizeSection(renameVal)
-    setRenameId(null)
-    if (!val || val === t.section) return
-    // 改名撞上同场已有区 → 合并（删掉这条，留原有那条）
-    const dup = tiers.find((x) => x.id !== t.id && x.section === val)
-    if (dup && !confirm(`已有区「${val}」，合并（删掉这条 ${t.section}）？`)) return
-    runTier(t.id, async () => {
-      if (dup) { await deleteTier(t.id); return `✓ ${t.section} 已合并进 ${val}` }
-      await patchTier(t.id, { section: val }); return `✓ ${t.section} → ${val}`
-    })
+  // 保存 = 整表重写（confirmTiers 本就是「先清空再整表写入」）。
+  // ⚠️ 保存后所有档都变成「已核对」（provisional 归 0）——用户是看着这一屏点的保存，
+  // 这**就是**人工确认。待归档桶若还没归位（没定价）会被当普通档写进去，所以拦一下。
+  async function saveTierBuckets() {
+    const rows = bucketsToTiers(editBuckets)
+    if (!rows.length) { setTierMsg('至少要留一个区，否则等于清空原价基准'); return }
+    const stillUnfiled = editBuckets.find((b) => b.name === UNFILED && b.sections.length > 0)
+    if (stillUnfiled && !window.confirm(`还有 ${stillUnfiled.sections.length} 个区在「待归档」里没归位，它们会被存成一个没有原价的档。继续吗？`)) return
+    setSavingTiers(true); setTierMsg(null)
+    try {
+      await confirmTiers({ event_id: event.id, tiers: rows })
+      const [t, fc] = await Promise.all([
+        getTiers(event.id),
+        getFaceCheck(event.id).then((r) => r.suggestions || []).catch(() => []),
+      ])
+      setTiers(t); setFaceSug(fc); setEditBuckets(null)
+      setTierMsg(`✓ 已保存 ${rows.length} 个区的原价`)
+    } catch (e) { setTierMsg(e.message) } finally { setSavingTiers(false) }
   }
 
   const openAddTier = () => setTierForm({ mode: 'add', section: '', tier_name: '', face_price: '' })
@@ -171,14 +191,19 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
     })
   }
 
-  // 3b：把「报价里有、档里没有」的区（如 FLOOR）归到某个已有档 → 新增一条别名 tier
-  function assignMissing(section, overIdx) {
-    const target = buildTierBuckets(tiers)[overIdx]
-    if (!target) return
-    runTier(`assign-${section}`, async () => {
-      await addTier({ event_id: event.id, section, face_price: target.price === '—' ? null : target.price, tier_name: target.name === '—' ? null : target.name })
-      return `✓ 已把 ${section} 归到 ${target.name}`
-    })
+  // 海报确认完/丢弃后刷新：档位和海报列表都要跟着变
+  async function reloadAfterPoster() {
+    await Promise.all([
+      getTiers(event.id).then(setTiers).catch(() => {}),
+      getEventPosters(event.id).then(setPosters).catch(() => {}),
+    ])
+  }
+
+  // 删掉一张海报（原价档位不动——档位一旦确认就是独立数据，重传解析会覆盖）
+  async function removePoster(id) {
+    if (!window.confirm('删掉这张海报？已确认的原价档位不受影响，你可以重新上传解析。')) return
+    try { await deleteUpload(id) } catch { /* 已经不在就算了 */ }
+    await reloadAfterPoster()
   }
 
   useEffect(() => {
@@ -192,7 +217,7 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
     // 漏掉它会让 deleting 永远停在 true —— 下一场的删除按钮一进来就转圈、取消也被 disabled 卡死。
     setConfirming(false); setTyped(''); setDelErr(null); setDeleting(false)
     setEditing(false)   // 切换场次时收起编辑弹窗
-    setEditingTiers(false); setTierForm(null); setRenameId(null)   // 切换场次时退出校对模式
+    setEditBuckets(null); setTierForm(null)   // 切换场次时退出校对模式
   }, [event.id])
 
   const fx = Number(event.face_fx_to_cny) || 1
@@ -242,81 +267,31 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
           <h2>票价种类</h2>
           <div className="spacer" />
           <span className="muted" style={{ marginRight: 8 }}>{tiers.length} 个分区 / {priceGroups.length} 档</span>
-          <button className="btn sm" onClick={() => { setEditingTiers(!editingTiers); setTierForm(null); setRenameId(null); setTierMsg(null) }}>
-              {editingTiers ? '✓ 完成校对' : '✎ 校对档位'}
+          <button className="btn sm" onClick={() => (editBuckets ? setEditBuckets(null) : beginTierEdit())}>
+              {editBuckets ? '✕ 退出校对' : '✎ 校对档位'}
           </button>
         </div>
-        {editingTiers && (
-          <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
-            拖区块到另一档 = 改档；<b>按住 Alt 拖 = 复制</b>到该档（一区多价）；<b>点区块改名</b>（如 F102→102，撞名会问是否合并）；✕ 删。
-          </div>
-        )}
-        {editingTiers && (
-          <>
-            <div className="row" style={{ marginTop: 10 }}>
-              <button className="btn sm primary" onClick={openAddTier}>＋ 新增档位</button>
-            </div>
-            {tierForm?.mode === 'add' && (
-              <div className="face-check" style={{ marginTop: 10 }}>
-                <div className="section-title">新增档位</div>
-                <TierFormFields
-                  form={tierForm}
-                  setForm={setTierForm}
-                  currency={cur}
-                  busy={busyTier != null}
-                  onSave={saveTierForm}
-                  onCancel={() => setTierForm(null)}
-                  showSection />
-              </div>
-            )}
-          </>
-        )}
         {tierMsg && <div className={`notice ${tierMsg.startsWith('✓') ? 'ok' : 'err'}`} style={{ marginTop: 10 }}>{tierMsg}</div>}
-        {!editingTiers && tiers.length === 0 ? (
-          <div className="empty"><div className="big">🎟️</div>还没有原价数据。去顶部「＋ 新建/海报」上传官方海报，自动读出各档原价。</div>
-        ) : editingTiers ? (
-          <div className="tier-edit" {...tierDrag.zoneProps} style={{ marginTop: 10 }}>
-            {buildTierBuckets(tiers).map((bkt, bi) => (
-              <div key={bi} ref={tierDrag.targetRef(bi)}
-                className={`tier-bucket${tierDrag.over === bi && tierDrag.dragging && tierDrag.dragging.fromKey !== bi ? ' drop-target' : ''}`}>
-                <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
-                  <b>{bkt.price === '—' ? '未定价' : `${bkt.price} ${cur}`}</b>
-                  {cur !== 'CNY' && bkt.price !== '—' && <span> ≈ ¥{Math.round(bkt.price * fx)}</span>}
-                  {bkt.name !== '—' && <span className="badge accent" style={{ marginLeft: 6 }}>{bkt.name}</span>}
-                </div>
-                <div className="row" style={{ gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: 8 }}>
-                  <button className="btn sm" onPointerDown={(e) => e.stopPropagation()}
-                    onClick={() => openBucketEdit(bkt)}>✎ 修改档位</button>
-                  {tierForm?.mode === 'edit' && tierForm.ids[0] === bkt.tiers[0]?.id && (
-                    <TierFormFields
-                      form={tierForm}
-                      setForm={setTierForm}
-                      currency={cur}
-                      busy={busyTier != null}
-                      onSave={saveTierForm}
-                      onCancel={() => setTierForm(null)} />
-                  )}
-                </div>
-                <div className="pillrow">
-                  {bkt.tiers.map((t) => (renameId === t.id ? (
-                    <input key={t.id} className="pill-add" style={{ width: 96 }} autoFocus
-                      value={renameVal} onChange={(e) => setRenameVal(e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitRename(t) } if (e.key === 'Escape') setRenameId(null) }}
-                      onBlur={() => commitRename(t)} />
-                  ) : (
-                    <span key={t.id} className={`pill${tierDrag.dragging && tierDrag.dragging.id === t.id ? ' dragging' : ''}`}
-                      onPointerDown={(e) => tierDrag.start(e, { id: t.id, section: t.section, fromKey: bi })}
-                      onClick={() => startRename(t)}
-                      title="拖到某档改档（Alt 拖=复制）；点一下改名">
-                      {t.section}{t.provisional ? <em className="wish-row">待核对</em> : null}
-                      <button onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); if (confirm(`删掉 ${t.section}？`)) removeOneTier(t) }}>✕</button>
-                    </span>
-                  )))}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
+        {!editBuckets && tiers.length === 0 ? (
+          <div className="empty"><div className="big">🎟️</div>还没有原价数据。用下方「座位图 / 官方海报」的「📷 上传海报」传官方海报，自动读出各档原价。</div>
+        ) : editBuckets ? (
+          <TierEditor
+            buckets={editBuckets}
+            setBuckets={setEditBuckets}
+            posterUrls={posters.map((p) => p.file_url)}
+            onZoom={setZoom}
+            saving={savingTiers}
+            onSave={saveTierBuckets}
+            onCancel={() => setEditBuckets(null)}
+            cancelLabel="放弃修改"
+            saveLabel="保存档位"
+            hint={<>
+              把区拖进正确的价格档（<b>按住 Alt 拖 = 复制</b>，用于一区多价）；<b>点区可多选</b>再批量归位；
+              档内「<b>＋区</b>」补上模型漏读的区；「<b>＋ 新增一档价格</b>」加新档。
+              带 <b>🕓 待核对</b> 的是报价表自动推的档，保存即视为你已核对。
+            </>}
+          />
+                ) : (
           <div className="table-scroll" style={{ marginTop: 8 }}>
             <table className="grid">
               <thead><tr><th>原价</th>{cur !== 'CNY' && <th>≈人民币</th>}<th>票种</th><th>覆盖分区</th></tr></thead>
@@ -396,10 +371,10 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
                   <b>{s.section}</b>{' '}
                   {s.kind === 'missing'
                     ? <>上面没有这个区，但 <b>{s.votes}</b> 条报价说原价是 <b>{s.quote_face} {cur}</b></>
-                    : <><b>{s.votes}</b> 条报价说原价是 <b>{s.quote_face} {cur}</b>，海报解析写的是 {s.tier_faces.join(' / ')} {cur}</>}
+                    : <><b>{s.votes}</b> 条报价说原价是 <b>{s.quote_face} {cur}</b>，海报解析写的是 {(s.tier_faces || []).join(' / ')} {cur}</>}
                   {s.votes < s.total && <span className="muted">（另 {s.total - s.votes} 条报价说法不同）</span>}
                   <span className="muted" style={{ marginLeft: 6 }}>
-                    依据：{s.evidence.slice(0, 3).map((e2, i) => (
+                    依据：{(s.evidence || []).slice(0, 3).map((e2, i) => (
                       <a key={i} href="#" onClick={(ev) => { ev.preventDefault(); setSrc(e2) }} style={{ marginRight: 6 }}>
                         {e2.seller_label || '报价'}#{e2.listing_id}
                       </a>
@@ -421,15 +396,16 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
                       </button>
                     </>
                   )}
+                  {/* 「✕ 删除」：这条建议不想再看到（如报价表那个原价本来就写错了）。
+                      只记一笔忽略，不动报价也不动档位。 */}
+                  <button className="btn sm ghost" disabled={applying != null}
+                    title="不采纳这条建议，并且不再提示这个区"
+                    onClick={() => dismissFace(s)}>✕ 删除</button>
                   {/* 3b：报价里有、档里没有的区（如 FLOOR 其实=VIP）→ 人工归到某个已有档 */}
-                  {s.kind === 'missing' && buildTierBuckets(tiers).length > 0 && (
-                    <select className="inp" style={{ maxWidth: 190 }} value="" disabled={busyTier != null}
-                      onChange={(e) => { const i = Number(e.target.value); if (!Number.isNaN(i)) assignMissing(s.section, i) }}>
-                      <option value="">归到某档 ▾</option>
-                      {buildTierBuckets(tiers).map((b, i) => (
-                        <option key={i} value={i}>{b.name !== '—' ? `${b.name} · ` : ''}{b.price === '—' ? '未定价' : `${b.price} ${cur}`}</option>
-                      ))}
-                    </select>
+                  {s.kind === 'missing' && (
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      → 点上方「✎ 校对档位」，它会出现在「待归档」里，拖进正确的档即可
+                    </span>
                   )}
                 </div>
               </div>
@@ -439,16 +415,22 @@ export default function InfoPage({ event, onDeleted, onUpdated, onAddPoster }) {
       </div>
 
       <div className="card">
-        <div className="row"><h2>座位图 / 官方海报</h2><div className="spacer" /><span className="muted">{posters.length} 张</span><button className='btn sm' onClick={onAddPoster}>＋补传官方海报</button></div>
+        <div className="row"><h2>座位图 / 官方海报</h2><div className="spacer" /><span className="muted">{posters.length} 张</span></div>
         {posters.length === 0 ? (
-          <div className="empty"><div className="big">🗺️</div>还没有海报。点击右上角「＋补传官方海报」即可上传官方购票海报。</div>
+          <div className="empty"><div className="big">🗺️</div>还没有海报。用下方「📷 上传海报」传官方购票海报，自动读出各区原价。</div>
         ) : (
           <div className="thumb-row" style={{ marginTop: 8 }}>
             {posters.map((p) => (
-              <img key={p.id} className="poster-thumb thumb-240" src={p.file_url} alt="海报" onClick={() => setZoom(p.file_url)} />
+              <span className="poster-cell" key={p.id}>
+                <img className="poster-thumb thumb-240" src={p.file_url} alt="海报" onClick={() => setZoom(p.file_url)} />
+                <button className="btn xs poster-del" title="删掉这张海报（原价档位不受影响，可重传重解析）"
+                  onClick={() => removePoster(p.id)}>✕ 删除</button>
+              </span>
             ))}
           </div>
         )}
+        {/* 上传/解析/确认全内联在这里：解析是几分钟的后台任务，弹窗关掉就看不到进度了 */}
+        <PosterPanel event={event} hasKey={hasKey} onSaved={reloadAfterPoster} />
       </div>
 
       {/* 危险操作：删整场。放概览页底部，删之前能看清上面摊开的这场信息。 */}

@@ -308,3 +308,57 @@ table.grid input.cell:focus { outline: none; border-color: var(--accent); backgr
   .wish-chip { padding: 9px 10px 9px 7px; font-size: 15px; }
   .wish-chip button { min-width: 24px; min-height: 24px; }
 }
+
+/* ── 解析进度条（海报 + 报价表共用，见 components/ParseProgress.jsx）── */
+.parse-progress { margin-top: 10px; text-align: left; }
+.parse-progress-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.parse-progress-head .muted { font-size: 12px; }
+.parse-progress-hint { font-size: 12px; margin-top: 6px; }
+.parse-bar {
+  margin-top: 8px; height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--line, rgba(127, 127, 127, .22));
+}
+.parse-bar-fill {
+  height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent, #6c8cff), var(--accent2, #9b7bff));
+  /* 进度只会前进，慢速过渡让它看起来是连续爬升而不是一跳一跳 */
+  transition: width .6s linear;
+}
+.btn.xs { padding: 2px 8px; font-size: 12px; line-height: 1.6; }
+
+/* 海报卡片：缩略图 + 删除按钮（可删掉重传重解析） */
+.poster-cell { position: relative; display: inline-block; }
+.poster-cell .poster-del {
+  position: absolute; right: 6px; top: 6px;
+  opacity: 0; transition: opacity .15s;
+  background: rgba(0, 0, 0, .62); color: #fff; border-color: transparent;
+}
+.poster-cell:hover .poster-del, .poster-cell:focus-within .poster-del { opacity: 1; }
+/* 触屏没有 hover，常驻显示 */
+@media (hover: none) { .poster-cell .poster-del { opacity: 1; } }
+.poster-panel { margin-top: 12px; }
+
+/* ── 榜单排序方式：分段控件（贴着榜单放，回答"这张表凭什么这么排"）── */
+.sortbar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 0 4px;
+}
+.sortbar-label { font-size: 13px; font-weight: 600; }
+.sortbar-hint { font-size: 12px; opacity: .65; }
+.segmented {
+  display: inline-flex; border-radius: 999px; overflow: hidden;
+  border: 1px solid var(--line, rgba(127, 127, 127, .3));
+}
+.segmented .seg {
+  border: 0; background: transparent; cursor: pointer;
+  padding: 6px 14px; font-size: 13px; color: inherit;
+  border-right: 1px solid var(--line, rgba(127, 127, 127, .3));
+  transition: background .15s, color .15s;
+}
+.segmented .seg:last-child { border-right: 0 }
+.segmented .seg:hover:not(.on):not(:disabled) { background: rgba(127, 127, 127, .12) }
+.segmented .seg.on {
+  background: linear-gradient(90deg, var(--accent, #6c8cff), var(--accent2, #9b7bff));
+  color: #fff; font-weight: 600;
+}
+.segmented .seg:disabled { opacity: .5; cursor: default }

@@ -13,7 +13,15 @@ vi.mock('../api.js', () => ({
 vi.mock('../components/Gate.jsx', () => ({ default: () => <div>口令页</div> }))
 vi.mock('../components/EventModal.jsx', () => ({ default: () => <div>新建弹窗</div> }))
 vi.mock('../components/UploadPage.jsx', () => ({ default: ({ event }) => <div>上传页：{event.artist}</div> }))
-vi.mock('../components/RankPage.jsx', () => ({ default: () => <div>找位置页</div> }))
+// 用挂载计数暴露「切场时有没有重新挂载」——许愿池残留就是因为没重新挂载
+let rankMounts = 0
+vi.mock('../components/RankPage.jsx', () => ({
+  default: ({ event }) => {
+    const React = require('react')
+    React.useEffect(() => { rankMounts += 1 }, [])
+    return <div>找位置页：{event.artist}</div>
+  },
+}))
 vi.mock('../components/TrackPage.jsx', () => ({ default: () => <div>追踪页</div> }))
 vi.mock('../components/TrendsPage.jsx', () => ({ default: () => <div>趋势页</div> }))
 vi.mock('../components/InfoPage.jsx', () => ({
@@ -55,5 +63,23 @@ describe('App 删除演唱会后的反馈与导航', () => {
 
     fireEvent.change(picker, { target: { value: '2' } })
     await waitFor(() => expect(screen.getByText('上传页：保留场')).toBeTruthy())
+  })
+})
+
+// ── 回归：切换演唱会时【找位置】必须重新挂载 ──
+// 不给 key 的话 React 复用同一实例 → 上一场选的区还留在许愿池里，
+// 榜单/预算也是旧的，用户只能手动刷新（实测踩过）。
+describe('切换演唱会时页面状态不串场', () => {
+  it('【找位置】随场次重新挂载（key=event.id），不残留上一场的许愿池', async () => {
+    render(<App />)
+    await screen.findByText('上传页：待删除场')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /找位置/ })) })
+    await screen.findByText('找位置页：待删除场')
+    const before = rankMounts
+
+    // 切到另一场（顶部下拉）
+    await act(async () => { fireEvent.change(document.querySelector('select.picker'), { target: { value: '2' } }) })
+    await screen.findByText('找位置页：保留场')
+    expect(rankMounts).toBeGreaterThan(before)   // ← 真的重新挂载了，state 归零
   })
 })

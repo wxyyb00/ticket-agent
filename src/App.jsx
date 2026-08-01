@@ -22,7 +22,6 @@ export default function App() {
   const [eventId, setEventId] = useState(null)
   const [tab, setTab] = useState('upload')
   const [showEventModal, setShowEventModal] = useState(false)
-  const [posterEventId, setPosterEventId] = useState(null)
   const [needAuth, setNeedAuth] = useState(false)
   const [deletedNote, setDeletedNote] = useState(null)
 
@@ -60,7 +59,7 @@ export default function App() {
                 </option>
               ))}
             </select>
-            <button className="btn sm" onClick={() => { setPosterEventId(null); setShowEventModal(true) }}>＋ 新建演唱会</button>
+            <button className="btn sm" onClick={() => setShowEventModal(true)}>＋ 新建演唱会</button>
           </div>
           <div className="spacer" />
           <div className="tabs main-nav">
@@ -100,7 +99,7 @@ export default function App() {
         ) : (
           <>
             {tab === 'info' && (
-              <InfoPage event={currentEvent} onAddPoster={() => { setPosterEventId(eventId); setShowEventModal(true) }} onDeleted={(deletedId, r) => {
+              <InfoPage key={currentEvent.id} event={currentEvent} hasKey={config?.hasKey} onDeleted={(deletedId, r) => {
                 // 手机走隧道每个来回 0.6~5s，所以直接用 DELETE 响应带回的列表，不再 listEvents()
                 const evs = r.events ?? events.filter((e) => e.id !== deletedId)
                 setEvents(evs)
@@ -117,8 +116,11 @@ export default function App() {
             <div style={{ display: tab === 'upload' ? 'block' : 'none' }} aria-hidden={tab !== 'upload'}>
               <UploadPage key={currentEvent.id} event={currentEvent} hasKey={config?.hasKey} />
             </div>
-            {tab === 'rank' && <RankPage event={currentEvent} />}
-            {tab === 'track' && <TrackPage event={currentEvent} />}
+            {/* ⚠️ key=event.id：许愿池/预算/榜单都是**这一场专属**的状态。不给 key 的话切场时
+                React 会复用同一个实例 → 上一场选的区还留在许愿池里，用户得手动刷新（实测踩过）。
+                TrackPage 的 data 靠 useEffect([event.id]) 重拉，但一并给 key 更省心。 */}
+            {tab === 'rank' && <RankPage key={currentEvent.id} event={currentEvent} />}
+            {tab === 'track' && <TrackPage key={currentEvent.id} event={currentEvent} />}
             {tab === 'trends' && <TrendsPage event={currentEvent} />}
           </>
         )}
@@ -126,9 +128,7 @@ export default function App() {
 
       {showEventModal && (
         <EventModal
-          posterEvent={posterEventId ? currentEvent : null}
-          hasKey={config?.hasKey}
-          onClose={() => { setShowEventModal(false); setPosterEventId(null) }}
+          onClose={() => setShowEventModal(false)}
           onCreated={async (newId) => { await reloadEvents(); if (newId) setEventId(newId) }}
         />
       )}

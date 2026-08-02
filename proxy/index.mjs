@@ -1,0 +1,92 @@
+// 解析代理（feat-023 方案B 的托管侧）。
+//
+// 存在的唯一理由：**让用户不必自备百炼 API Key**。它持有 Key、代为调模型，
+// 然后把模型返回的 JSON 原样交还给用户本机的 app。
+//
+// 硬性设计约束（改这个文件前先读）：
+//   - **无状态、不落盘**：不连 SQLite、不写文件、不记日志正文。用户的报价表数据
+//     全程只在他自己电脑上，本服务只是「借一次 Key」的转发站。图片进内存、用完即弃。
+//   - **不做业务**：归一化(splitSections)、sanity 检查、入库、补全场次信息，
+//     全部留在用户本机的 server/index.mjs。这里只负责「调模型 + 还原始 JSON」。
+//   - **prompt 与 JSON 契约不复制**：直接 import 产品的 server/parse.mjs（DRY）。
+//     改 prompt 只有那一处，代理自动跟着走。
+//
+// 起服务：npm run proxy（本地）；部署见 deploy/proxy.md。
+import 'dotenv/config'
+import express from 'express'
+import { parseListings, parsePoster } from '../server/parse.mjs'
+import { config } from '../server/llm.mjs'
+import { createQuota } from '../server/lib/quota.mjs'
+
+// ⚠️ 只认 PROXY_PORT，**故意不回退到 PORT**：本地 .env 里的 PORT 是主服务(8788)的，
+// 回退会让 `npm run proxy` 悄悄抢占主服务端口（实测踩过）。部署到 Render 等平台时
+// 显式把 PROXY_PORT 设成平台要求的端口即可。
+const PROXY_PORT = process.env.PROXY_PORT || 8790
+
+const {
+  PROXY_PER_INSTALL_DAILY = '',
+  PROXY_GLOBAL_DAILY = '',
+  PROXY_ALLOW_ORIGIN = '*',
+} = process.env
+
+export const quota = createQuota({
+  perInstallDaily: Number(PROXY_PER_INSTALL_DAILY) || 30,
+  globalDaily: Number(PROXY_GLOBAL_DAILY) || 1500,
+})
+
+export const app = express()
+// 图片以 data URL 走 JSON 传进来，体积和主服务对齐。
+app.use(express.json({ limit: '30mb' }))
+
+// 用户端是桌面 app / 静态站，必然跨域。
+app.use((req, res, next) => {
+  res.set('Access-Control-Allow-Origin', PROXY_ALLOW_ORIGIN)
+  res.set('Access-Control-Allow-Headers', 'Content-Type, X-Install-Id')
+  res.set('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
+  if (req.method === 'OPTIONS') return res.sendStatus(204)
+  next()
+})
+
+// 免费层会休眠，客户端可先打这里把服务唤醒，再发真正的解析请求。
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, hasKey: config.hasKey, quota: quota.stats() })
+})
+
+// 唯一的业务端点。kind=table → 报价截图/文本；kind=poster → 官方海报。
+app.post('/v1/parse', async (req, res) => {
+  const installId = String(req.get('X-Install-Id') || '').slice(0, 64)
+  const { kind, images, text, eventContext = '' } = req.body || {}
+
+  if (kind !== 'table' && kind !== 'poster') {
+    return res.status(400).json({ error: 'kind 必须是 table 或 poster' })
+  }
+  const urls = Array.isArray(images) ? images.filter((x) => typeof x === 'string' && x.startsWith('data:')) : []
+  if (!urls.length && !(kind === 'table' && text)) {
+    return res.status(400).json({ error: '请提供 images(data URL 数组) 或 text' })
+  }
+
+  const gate = quota.admit(installId)
+  if (!gate.ok) {
+    if (gate.retryAfterSec) res.set('Retry-After', String(gate.retryAfterSec))
+    return res.status(gate.code === 'no_install_id' ? 400 : 429).json({ error: gate.message, code: gate.code })
+  }
+
+  try {
+    const parsed = kind === 'poster'
+      ? await parsePoster({ imageDataUrls: urls, eventContext, model: config.POSTER_MODEL })
+      : await parseListings({ imageDataUrl: urls[0], text, eventContext })
+    res.json({ parsed, quota: { used: gate.installUsed, limit: gate.installLimit } })
+  } catch (err) {
+    // 上游超时/挂了不算用户头上，退还额度。
+    quota.refund(installId)
+    console.error('[proxy] parse failed:', err.message)
+    res.status(502).json({ error: err.message, raw: err.raw })
+  }
+})
+
+// 被 import 时（测试）不自动监听。
+if (import.meta.url === `file://${process.argv[1]}`) {
+  app.listen(PROXY_PORT, () => {
+    console.log(`[proxy] :${PROXY_PORT}  key=${config.hasKey ? '已配置' : '⚠️ 缺失'}  ${JSON.stringify(quota.stats())}`)
+  })
+}

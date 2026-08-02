@@ -35,13 +35,17 @@ describe('单一售价不得冒充票面原价', () => {
     expect(reliableFacePrice(row)).toBe(680)
   })
 
-  it('可疑原价不进入截图校对，也不能自动建立待核对档', () => {
+  it('可疑原价不进入截图校对，**也绝不被当成原价写进档位**', () => {
     const rows = [
       listing('202区', 1600, 1600, '8月8日 202区 D行 1600 4'),
       listing('202区', 1600, 1600, '8月8日 202区 E行 1600 2'),
     ]
     expect(compareFaces(rows, [])).toEqual([])
-    expect(autoSeedFaces(rows, [])).toEqual([])
+    // 该区仍会被建成**空档**（这样用户能在概览页直接补价，不必手敲区号），
+    // 但那个可疑的 1600 **一分钱都不能**被写进 face_price —— 这才是这条护栏保的东西。
+    const seeds = autoSeedFaces(rows, [])
+    expect(seeds).toEqual([{ section: '202', face_price: null, votes: 0 }])
+    expect(seeds.every((s) => s.face_price == null)).toBe(true)
   })
 })
 

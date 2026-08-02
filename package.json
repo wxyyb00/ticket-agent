@@ -16,14 +16,16 @@
     "start": "NODE_ENV=production node server/index.mjs",
     "serve": "npm run build && npm start",
     "demo": "node scripts/seed-demo.mjs",
-    "demo:clean": "node scripts/seed-demo.mjs --clean"
+    "demo:clean": "node scripts/seed-demo.mjs --clean",
+    "proxy": "node proxy/index.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",
     "multer": "^2.2.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "recharts": "^2.15.0"
+    "recharts": "^2.15.0",
+    "undici": "^7.28.0"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.1",

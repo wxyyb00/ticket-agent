@@ -25,6 +25,7 @@ export function deleteEventCascade(db, eventId) {
     const listings = del('DELETE FROM listings  WHERE event_id=?')
     const watchlist = del('DELETE FROM watchlist WHERE event_id=?')
     const tiers = del('DELETE FROM event_tiers WHERE event_id=?')
+    del('DELETE FROM face_check_ignored WHERE event_id=?')
     const uploads = del('DELETE FROM uploads    WHERE event_id=?')
     del('DELETE FROM events WHERE id=?')
     db.exec('COMMIT')

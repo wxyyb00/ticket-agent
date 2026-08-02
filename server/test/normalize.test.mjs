@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   toNumber, normalizeSection, splitSections, inferSectionType, rowToRank, parseRowRange,
-  normalizeDate, parsePrice, normalizeListing, positionKey, isRandomSection, repairFloorSection,
+  normalizeDate, parsePrice, normalizeListing, positionKey, isRandomSection, repairFloorSection, unpackSeatText,
 } from '../lib/normalize.mjs'
 
 describe('toNumber', () => {
@@ -214,5 +214,96 @@ describe('splitSections 复合 section 兜底拆分', () => {
 
   it('中文区名不被空格误拆', () => {
     expect(splitSections('内场1区')).toEqual(['内场1区'])
+  })
+})
+
+describe('字母排名次（表格列号那套：A<B<…<Z<AA<AB<…<BA）', () => {
+  it.each([['A', 1], ['B', 2], ['Z', 26], ['AA', 27], ['AB', 28], ['AZ', 52], ['BA', 53], ['BB', 54], ['AAA', 703]])
+    ('%s → %i', (raw, want) => { expect(rowToRank(raw)).toBe(want) })
+
+  it('严格单调：A < B < … < Z < AA < AB < … < BA', () => {
+    const seq = ['A', 'B', 'Z', 'AA', 'AB', 'AZ', 'BA', 'BB']
+    const ranks = seq.map(rowToRank)
+    for (let i = 1; i < ranks.length; i++) expect(ranks[i]).toBeGreaterThan(ranks[i - 1])
+  })
+
+  // 真实数据里有 "BF排1x"：BF 是排、1x 是座位号。
+  // 早前会走 parseRowRange 把座位号 1 当排号 → 把最后几排读成第 1 排（前排优先会彻底排反）。
+  it('"BF排1x" 读成 BF 排，不是第 1 排', () => {
+    expect(rowToRank('BF排1x')).toBe(rowToRank('BF'))
+    expect(rowToRank('BF排1x')).not.toBe(1)
+  })
+
+  it('数字排和中文排照旧', () => {
+    expect(rowToRank('3')).toBe(3)
+    expect(rowToRank('第3排')).toBe(3)
+    expect(rowToRank('前5排')).toBe(1)
+  })
+
+  it('读不出的仍返回 null（调用方会让它沉底，不当第 0 排）', () => {
+    expect(rowToRank('甲')).toBeNull()
+    expect(rowToRank('')).toBeNull()
+    expect(rowToRank(null)).toBeNull()
+  })
+})
+
+describe('unpackSeatText：一列打包了「区+排+座位」时拆开（后端兜底，不信 prompt）', () => {
+  it('实测场景：「라区域2排1X」→ 区=라、排=2排、座位=1X', () => {
+    expect(unpackSeatText('라区域2排1X', '1', '1X'))
+      .toEqual({ section: '라', row_label: '2排', seat_no: '1X' })
+  })
+
+  it('中文表：「C2区3排12号」→ C2 / 3排 / 12号', () => {
+    expect(unpackSeatText('C2区3排12号', null, null))
+      .toEqual({ section: 'C2', row_label: '3排', seat_no: '12号' })
+  })
+
+  it('带空格照样拆', () => {
+    expect(unpackSeatText('라 区域 1 排 X', null, null))
+      .toEqual({ section: '라', row_label: '1排', seat_no: 'X' })
+  })
+
+  // ⚠️ 克制原则：这些都不该动
+  it.each([
+    ['A2', 'AH', '12'],          // 正常数据
+    ['前排区', '3排', null],       // 区名含「排」但没有紧邻数字
+    ['1F', 'C2区1排', null],      // 楼层场景，交给 repairFloorSection
+    ['', null, null],
+    [null, null, null],
+  ])('不该拆的原样返回：section=%s', (sec, row, seat) => {
+    expect(unpackSeatText(sec, row, seat)).toEqual({
+      section: sec ?? null, row_label: row ?? null, seat_no: seat ?? null,
+    })
+  })
+
+  it('拆不出区名（只剩说明词）就不动，宁可留给用户纠错', () => {
+    expect(unpackSeatText('区域3排5号', null, null).section).toBe('区域3排5号')
+  })
+
+  it('打包串里没有座位号时，保留模型单独填的那个', () => {
+    expect(unpackSeatText('B1区5排', null, '7号').seat_no).toBe('7号')
+  })
+})
+
+describe('normalizeListing 接上兜底后', () => {
+  it('打包列的行：区/排/座位都归位，排名次也跟着对', () => {
+    const out = normalizeListing({ section: '라区域2排1X', row_label: '1', seat_no: '1X', price: 2450 })
+    expect(out.section).toBe('라')
+    expect(out.row_label).toBe('2排')
+    expect(out.seat_no).toBe('1X')
+    expect(out.row_rank).toBe(2)      // ← 之前是 1（座位号首位），排序会错
+  })
+})
+
+describe('掩码座位 + 单独的「X范围」列 → 合成完整座位号', () => {
+  it('打包串给掩码、模型给范围 → 1X(7-9)', () => {
+    expect(unpackSeatText('라区域2排1X', null, '(7-9)').seat_no).toBe('1X(7-9)')
+    expect(unpackSeatText('라 区域 1 排 X', null, '4-6').seat_no).toBe('X(4-6)')
+  })
+  it('范围列没给 → 就用掩码本身', () => {
+    expect(unpackSeatText('라区域2排1X', null, null).seat_no).toBe('1X')
+  })
+  it('seat_no 不是范围（是真座位号）→ 以打包串里的为准，不乱拼', () => {
+    expect(unpackSeatText('C2区3排12号', null, '12号').seat_no).toBe('12号')
   })
 })

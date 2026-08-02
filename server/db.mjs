@@ -65,6 +65,16 @@ CREATE TABLE IF NOT EXISTS watchlist (
   UNIQUE(event_id, position_key)
 );
 
+-- 被用户「删掉」的报价校对建议。建议本身是实时算出来的，没有实体行可删，
+-- 所以把「别再提示这个区」记在这里。**引用 events → 必须进 deleteEventCascade。**
+CREATE TABLE IF NOT EXISTS face_check_ignored (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id   INTEGER NOT NULL REFERENCES events(id),
+  section    TEXT    NOT NULL,
+  created_at TEXT    DEFAULT (datetime('now')),
+  UNIQUE(event_id, section)
+);
+
 CREATE TABLE IF NOT EXISTS listings (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,
   upload_id      INTEGER NOT NULL REFERENCES uploads(id),

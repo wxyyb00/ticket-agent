@@ -48,6 +48,10 @@ export const parsePoster = (files, eventId, eventContext = '') => {
   if (eventContext) fd.append('eventContext', eventContext)
   return jsonFetch('/api/parse-poster', { method: 'POST', body: fd })
 }
+// 海报解析是后台任务（实测 85s~554s）：上面那个立刻返回 { job_id, poster_uploads }，
+// 结果要靠下面这两个拿。用户等待期间可以照常去传报价表。
+export const getParseJob = (jobId) => jsonFetch(`/api/parse-jobs/${jobId}`)
+export const listParseJobs = (eventId) => jsonFetch(`/api/parse-jobs?event_id=${eventId}`)
 export const confirmTiers = (body) =>
   jsonFetch('/api/event-tiers/confirm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 export const getTiers = (eventId) => jsonFetch(`/api/event-tiers?event_id=${eventId}`)
@@ -66,19 +70,45 @@ export const getSellers = (eventId) => jsonFetch(`/api/sellers?event_id=${eventI
 
 // 报价截图校对海报原价 → { suggestions:[{section, quote_face, votes, tier_faces, kind, confident, multi_tier, evidence}] }
 export const getFaceCheck = (eventId) => jsonFetch(`/api/face-check?event_id=${eventId}`)
+// 「✕ 删除」一条校对建议 = 记一笔忽略（建议是实时算的，没有实体行可删）。返回刷新后的建议列表。
+export const ignoreFaceSuggestion = (eventId, section) =>
+  jsonFetch('/api/face-check/ignore', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ event_id: eventId, section }) })
 export const applyFaceFix = (eventId, fixes) =>
   jsonFetch('/api/face-check/apply', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ event_id: eventId, fixes }) })
 
-// 解析截图（multipart）或文本（json）→ { upload_id, file_url, raw_text, seller_label, rows }
-export const parseImage = (file, eventId, eventContext = '', signal) => {
+// 提交解析（截图 multipart / 文本 json）。⚠️ **只是提交**，立刻返回 { job_id, upload_id, file_url }；
+// 真正的结果要轮询任务拿。长表实测 184s~400s，所以不能再用一个长 HTTP 请求干等。
+export const parseImage = (file, eventId, eventContext = '') => {
   const fd = new FormData()
   fd.append('image', file)
   fd.append('event_id', String(eventId))
   if (eventContext) fd.append('eventContext', eventContext)
-  return jsonFetch('/api/parse', { method: 'POST', body: fd, signal })
+  return jsonFetch('/api/parse', { method: 'POST', body: fd })
 }
-export const parseText = (text, eventId, eventContext = '', signal) =>
-  jsonFetch('/api/parse', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, event_id: eventId, eventContext }), signal })
+export const parseText = (text, eventId, eventContext = '') =>
+  jsonFetch('/api/parse', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, event_id: eventId, eventContext }) })
+
+// 取消解析：模型请求停不掉，但结果会被丢弃、已落盘的图会被清掉（后端 runTableJob 自查）。
+export const cancelParseJob = (jobId) => jsonFetch(`/api/parse-jobs/${jobId}`, { method: 'DELETE' })
+// 领取结果的一次性令牌。入库前必须先拿到 ok:true——「当次轮询」和「切场/刷新后捡回」
+// 是两条都能拿到结果的路，不加这道闸就会把同一张表的报价重复入库。
+export const claimParseJob = (jobId) => jsonFetch(`/api/parse-jobs/${jobId}/claim`, { method: 'POST' })
+
+// 「提交 + 等到出结果」的封装，给上传页那种顺序批量流程用（它需要 await 每一张）。
+// onJob(id) 拿到任务号（供取消），onTick(sec) 喂进度条。
+// 结果形状与旧的同步 parseImage 完全一致，所以 importParsed 等下游逻辑不用改。
+async function awaitParse(started, { onJob, onTick, shouldStop } = {}) {
+  const { pollUntilSettled } = await import('./lib/pollParseJob.js')
+  onJob?.(started.job_id)
+  const out = await pollUntilSettled(started.job_id, { onTick, shouldStop })
+  if (out.status === 'cancelled') { const a = new Error('已取消'); a.code = ABORTED; throw a }
+  if (out.status === 'failed') { const e = new Error(out.error); e.raw = out.raw; throw e }
+  return out.result
+}
+export const parseImageJob = async (file, eventId, eventContext = '', hooks) =>
+  awaitParse(await parseImage(file, eventId, eventContext), hooks)
+export const parseTextJob = async (text, eventId, eventContext = '', hooks) =>
+  awaitParse(await parseText(text, eventId, eventContext), hooks)
 
 export const confirmListings = (body) =>
   jsonFetch('/api/listings/confirm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
@@ -108,6 +138,7 @@ export const positionKey = (l) => {
   return [norm(l.show_date), position, norm(l.row_label)].join('|')
 }
 
+// body: { event_id, budget, tiers, show_date, mode }  mode 见 server/lib/rank.mjs 的 RANK_MODES
 export const rank = (body) =>
   jsonFetch('/api/rank', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 

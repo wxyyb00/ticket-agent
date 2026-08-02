@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "cases": [{
+    "id": "pondphuwin-poster",
+    "kind": "poster",
+    "sample_file": "samples/pondphuwin-poster.<jpg|png>",
+    "status": "pending-human-annotation",
+    "expected": { "legend": [], "price_tiers": [] },
+    "notes": "正式测试前由维护者按原图人工填写；不接受模型输出反填。"
+  }]
+}

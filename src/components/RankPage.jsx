@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { rank, getTiers, getShowDates, getWatchlist, addWatch, removeWatch, positionKey, getEventPosters } from '../api.js'
+// 模式清单直接用后端那份（零依赖纯常量），避免前后端两套列表漂移
+import { RANK_MODES, DEFAULT_RANK_MODE } from '../../server/lib/rank.mjs'
 import SourceViewer from './SourceViewer.jsx'
 import SourceThumb from './SourceThumb.jsx'
 import WishPool from './WishPool.jsx'
@@ -8,6 +10,7 @@ import WishPool from './WishPool.jsx'
 export default function RankPage({ event }) {
   // 许愿池：数组顺序 = 优先级（index 0 = 最想要），后端 rankListings 就是这么消费的
   const [tiers, setTiers] = useState([])
+  const [mode, setMode] = useState(DEFAULT_RANK_MODE)   // 排序方式：性价比 / 前排 / 贴舞台
   const [posters, setPosters] = useState([])   // 座位图/官方海报，挑位置时对照看
   const [showMap, setShowMap] = useState(false)
   const [zoom, setZoom] = useState(null)
@@ -54,17 +57,23 @@ export default function RankPage({ event }) {
     setBusy(true); setErr(null)
     try {
       // 只提交填了区的档：空档在后端 matchTier 里所有维度通配 = 匹配一切，
-      // 排在前面会把全部挂单吃进首选层，让排序失去意义。
+      // 排在前面会把全部挂单吃进第1志愿，让排序失去意义。
       const cleanTiers = tiers
         .filter((t) => String(t.section || '').trim())
         .map((t) => ({
           section: t.section.trim(),
           row_max: t.row_max ? Number(t.row_max) : undefined,
         }))
-      const r = await rank({ event_id: event.id, budget: budget ? Number(budget) : null, tiers: cleanTiers, show_date: showDate || null })
+      const r = await rank({ event_id: event.id, budget: budget ? Number(budget) : null, tiers: cleanTiers, show_date: showDate || null, mode })
       setResult(r)
     } catch (e) { setErr(e.message) } finally { setBusy(false) }
   }
+
+  // 换排序方式 → 立刻重排。排序是纯 SQL + 纯函数（不调模型），一次几毫秒，
+  // 让用户点一下就看到变化，才谈得上"一眼看懂这三个按钮是干嘛的"。
+  // 只在已经有榜单时触发，避免一进页面就空跑。
+  const hasResult = Boolean(result)
+  useEffect(() => { if (hasResult) run() }, [mode])
 
   const sectionOptions = [...new Set(sections.map((s) => s.section).filter(Boolean))]
   // 把原价基准按「票种/类型 + 原价」归组，许愿池可一键把一整档的所有区加进去（省得一个个选）。
@@ -73,22 +82,8 @@ export default function RankPage({ event }) {
   return (
     <div>
       <div className="card">
-        <h2>找性价比最高的位置 · {event.artist}</h2>
-        <div className="muted">
-          按优先级填几档心仪分区(越靠上越想要)+ 预算。系统在预算内、优先满足高优先级，同档挑最便宜 = 性价比最优。
-          {sections.length > 0 ? '（分区候选来自官方海报；加价倍数已把票面按汇率折成人民币）' : '（没有官方原价则不显示加价倍数）'}
-        </div>
-
-        {dates.length > 0 && (
-          <div className="row" style={{ marginTop: 14 }}>
-            <label className="field">场次日期
-              <select className="inp" value={showDate} onChange={(e) => setShowDate(e.target.value)}>
-                <option value="">全部日期</option>
-                {dates.map((d) => <option key={d} value={d}>{d}</option>)}
-              </select>
-            </label>
-          </div>
-        )}
+        <h2>找位置 · {event.artist}</h2>
+        <div className="muted">把想要的区丢进许愿池（越靠前越想要），设个预算，就能出榜单。</div>
 
         {/* 座位图：挑位置时得对着图看分区在哪。默认折叠，手机上别把结果挤下去。 */}
         {posters.length > 0 && (
@@ -111,13 +106,22 @@ export default function RankPage({ event }) {
         <div style={{ marginTop: 16 }}>
           <div className="section-title">🪄 许愿池 <span className="muted" style={{ fontWeight: 400 }}>· 越靠前越想要，拖动换顺序</span></div>
           <WishPool value={tiers} onChange={setTiers} options={sectionOptions} groups={tierGroups} />
-          <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
-            提示：字母排(如 AH/BG)会尽力估算名次，可能不精确；这类分区建议"排数上限"留空，靠分区+备注判断。
+          <div className="muted" style={{ marginTop: 8, fontSize: 12 }}
+            title="A、B…Z、AA、AB…BA 依次往后，和表格列号一个规则">
+            字母排也能用「排数上限」筛 ⓘ
           </div>
         </div>
 
-        <div className="row" style={{ marginTop: 18 }}>
-          <label className="field" style={{ maxWidth: 200 }}>预算上限（元 CNY）
+        <div className="row" style={{ marginTop: 18, alignItems: 'flex-end', gap: 12, flexWrap: 'wrap' }}>
+          {dates.length > 0 && (
+            <label className="field" style={{ maxWidth: 170 }}>场次日期
+              <select className="inp" value={showDate} onChange={(e) => setShowDate(e.target.value)}>
+                <option value="">全部日期</option>
+                {dates.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+            </label>
+          )}
+          <label className="field" style={{ maxWidth: 180 }}>预算上限（元 CNY）
             <input className="inp" type="number" value={budget} onChange={(e) => setBudget(e.target.value)} placeholder="如 20000" />
           </label>
           <div className="spacer" />
@@ -155,12 +159,24 @@ export default function RankPage({ event }) {
               {result.counts.matchedOverBudget > 0 && ` · 另有 ${result.counts.matchedOverBudget} 条超预算`}
             </span>
           </div>
+          {/* 排序方式贴着榜单放：它回答的是「这张表凭什么这么排」，属于结果不属于设置。
+              切换即时重排（纯 SQL+纯函数，不调模型），不用再点一次「找最优位置」。 */}
+          <div className="sortbar">
+            <span className="sortbar-label">排序方式</span>
+            <div className="segmented">
+              {RANK_MODES.map((m) => (
+                <button key={m.id} className={`seg ${mode === m.id ? 'on' : ''}`}
+                  disabled={busy} onClick={() => setMode(m.id)}>{m.label}</button>
+              ))}
+            </div>
+            <span className="sortbar-hint">{RANK_MODES.find((m) => m.id === mode)?.hint}</span>
+          </div>
           {result.ranked.length === 0 ? (
             <div className="empty">预算内没有符合偏好的位置。放宽偏好/提高预算，或先去「上传报价」录入更多表格。</div>
           ) : (
             <div className="table-scroll">
               <table className="grid">
-                <thead><tr><th></th><th>来源截图</th><th>优先级</th>{dates.length > 0 && <th>日期</th>}<th>位置</th><th>售价¥</th>{result.hasFaceValue && <th>原价≈¥</th>}{result.hasFaceValue && <th>加价</th>}<th>备注</th></tr></thead>
+                <thead><tr><th></th><th>来源截图</th><th>优先级</th>{dates.length > 0 && <th>日期</th>}<th>位置</th><th>售价¥</th>{result.hasFaceValue && <th>原价≈¥</th>}{result.hasFaceValue && <th>加价</th>}<th>备注 / 位置线索</th></tr></thead>
                 <tbody>
                   {result.ranked.map((r) => (
                     <tr key={r.id}>
@@ -172,7 +188,14 @@ export default function RankPage({ event }) {
                       <td><b>¥{r.price}</b></td>
                       {result.hasFaceValue && <td className="muted">{r.face_cny ? `¥${r.face_cny}` : '—'}</td>}
                       {result.hasFaceValue && <td>{r.markup ? <span className={`badge ${r.markup >= 4 ? 'bad' : r.markup >= 2.5 ? 'warn' : 'good'}`}>{r.markup}×</span> : '—'}</td>}
-                      <td className="muted">{r.note || '—'}</td>
+                      <td className="muted">
+                        {r.note || '—'}
+                        {/* 系统凭什么这么排，要让用户一眼能看见并否决 —— 尤其「反贴」只是惯例不是铁律 */}
+                        {(r.seat_labels || []).map((l) => (
+                          <span key={l} className={`badge ${l.includes('反贴') ? 'warn' : l.includes('⚠️') ? 'warn' : 'accent'}`}
+                            style={{ marginLeft: 4 }}>{l}</span>
+                        ))}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

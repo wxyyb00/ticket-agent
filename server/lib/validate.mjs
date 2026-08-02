@@ -51,7 +51,7 @@ function dateKeys(values) {
 
 // 主检查。parsed = 模型返回；event = events 表那行。
 // 返回 { level: 'ok'|'warn', warnings: [{code, message}] }
-export function checkUploadSanity(parsed, event) {
+export function checkUploadSanity(parsed, event, normalizedRows) {
   const warnings = []
   const p = parsed || {}
   const rows = Array.isArray(p.listings) ? p.listings : []
@@ -95,6 +95,19 @@ export function checkUploadSanity(parsed, event) {
 
   if (rows.length === 0 && p.doc_type !== 'other') {
     warnings.push({ code: 'empty', message: '没解析出任何座位行。可能图太糊、不是报价表，或这批本来就没内容。' })
+  }
+
+  // ⚠️ 必须看**归一化之后**的行：prompt 现在故意让模型把打包列原样照抄进 section，
+  // 由 unpackSeatText 确定性地拆。看原始输出只会满屏误报。
+  // 这里要抓的是「拆完仍然带着排号」= 兜底也没搞定的形态，那才需要人工核对。
+  const checkRows = Array.isArray(normalizedRows) ? normalizedRows : rows
+  const packed = checkRows.filter((r) => /\d\s*排/.test(String(r.section ?? '')))
+  if (packed.length) {
+    warnings.push({
+      code: 'packed_section',
+      message: `有 ${packed.length} 行的「分区」里混着排号（如 ${packed[0].section}），`
+        + '多半是这张表把区/排/座位挤在同一列、没能自动拆开。请点缩略图进去核对分区和排。',
+    })
   }
 
   // 一行有效 = 至少有区或排、且有售价。全是空壳说明识别质量很差。

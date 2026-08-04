@@ -79,6 +79,7 @@ export async function chat({ model, messages, temperature = 0, response_format, 
   if (vl_high_resolution_images && up.supportsHighResolutionImages) body.vl_high_resolution_images = true
   if (response_format) body.response_format = response_format
 
+  const startedAt = performance.now()
   let resp
   try {
     resp = await undiciFetch(`${up.baseUrl.replace(/\/$/, '')}/chat/completions`, {
@@ -93,5 +94,10 @@ export async function chat({ model, messages, temperature = 0, response_format, 
   }
   const text = await resp.text()
   if (!resp.ok) throw new Error(`上游 ${resp.status}: ${text.slice(0, 500)}`)
-  return JSON.parse(text)
+  const json = JSON.parse(text)
+  // 用量日志。方舟/百炼的「推理限额」都按 token 计，撞上就自动停服且 2 小时内改不回来，
+  // 所以额度得按实测定，不能靠拍脑袋。每次调用一行，**只记数字不记正文**（正文含用户报价数据）。
+  const u = json?.usage
+  if (u) console.log(`[llm] ${model} in=${u.prompt_tokens ?? '?'} out=${u.completion_tokens ?? '?'} total=${u.total_tokens ?? '?'} ${Math.round(performance.now() - startedAt)}ms`)
+  return json
 }

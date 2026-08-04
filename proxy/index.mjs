@@ -52,6 +52,24 @@ app.get('/health', (_req, res) => {
   res.json({ ok: true, hasKey: config.hasKey, quota: quota.stats() })
 })
 
+// 临时诊断端点：干等 N 秒再返回，**不调模型、不花钱**。
+//
+// 为什么需要它：线上实测报价表/海报解析在 158s、183s、188s 处连接被断（HTTP 000，无响应），
+// 但截断点不固定，不像写死的超时。怀疑托管平台掐的是「连接空闲太久」而不是「请求总时长」
+// ——我们的请求 body 几秒发完，之后两三分钟一个字节都不流动。这个端点复现的正是那段沉默，
+// 但不烧 token（拿海报撞一次是 2.2 万）。sleep=200 也断 → 坐实空闲说；不断 → 病因在模型那条路上。
+//
+// **默认关闭**，要显式设 PROXY_DEBUG=1 才启用。调试端点最大的风险是被忘在公网服务上，
+// 用环境变量控制意味着删掉那个变量就没了，不用改代码、不用等一次代码评审。
+if (process.env.PROXY_DEBUG === '1') {
+  app.get('/debug/sleep', async (req, res) => {
+    const sec = Math.min(Math.max(Number(req.query.s) || 10, 1), 600)
+    const startedAt = Date.now()
+    await new Promise((r) => setTimeout(r, sec * 1000))
+    res.json({ ok: true, requested_sec: sec, actual_ms: Date.now() - startedAt })
+  })
+}
+
 // 唯一的业务端点。kind=table → 报价截图/文本；kind=poster → 官方海报。
 app.post('/v1/parse', async (req, res) => {
   const installId = String(req.get('X-Install-Id') || '').slice(0, 64)

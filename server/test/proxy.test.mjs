@@ -79,4 +79,12 @@ describe('POST /v1/parse', () => {
     expect(resp.status).toBe(204)
     expect(resp.headers.get('access-control-allow-headers')).toContain('X-Install-Id')
   })
+
+  // 调试端点最容易犯的错就是「上线时忘了它开着」。这条锁的是**默认关闭**：
+  // 本测试进程没设 PROXY_DEBUG，所以路由压根不该存在。
+  it('/debug/sleep 默认不存在，必须显式 PROXY_DEBUG=1 才启用', async () => {
+    expect(process.env.PROXY_DEBUG).not.toBe('1')
+    const resp = await fetch(`${base}/debug/sleep?s=1`)
+    expect(resp.status).toBe(404)
+  })
 })

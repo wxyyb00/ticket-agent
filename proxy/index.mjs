@@ -69,12 +69,18 @@ if (process.env.PROXY_DEBUG === '1') {
     // 平台卡的若是「连接空闲太久」，心跳能救，改动小；若卡的是「请求总时长」，心跳无用，只能换平台。
     // 空格是故意选的——JSON.parse 容忍前导空白，所以末尾直接追加真正的 JSON body 就能被正常解析，
     // 不用改 content-type、不用发明新协议。
+    // hbkb=N → 每次心跳写 N KB 空格（默认 4KB）。
+    // ⚠️ 实测教训：最初每次只写 1 个字节，线上 107 秒内客户端收到 **0 字节**，
+    // 一度被读成「心跳无效」。但同一份代码在本地是好的（+10s/+20s/+30s 各收到 1 字节），
+    // 说明不是心跳没发，是中间代理有缓冲阈值——攒不满就不转发，10 个字节远远不够。
+    // 所以心跳的大小本身是个实验变量，必须能调。
     const heartbeat = req.query.hb === '1'
+    const hbChunk = ' '.repeat(Math.min(Math.max(Number(req.query.hbkb) || 4, 1), 64) * 1024)
     let timer = null
     if (heartbeat) {
       res.set('Content-Type', 'application/json')
       res.flushHeaders()
-      timer = setInterval(() => res.write(' '), 10_000)
+      timer = setInterval(() => res.write(hbChunk), 10_000)
     }
     await new Promise((r) => setTimeout(r, sec * 1000))
     if (timer) clearInterval(timer)

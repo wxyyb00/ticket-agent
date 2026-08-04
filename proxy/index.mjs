@@ -65,8 +65,22 @@ if (process.env.PROXY_DEBUG === '1') {
   app.get('/debug/sleep', async (req, res) => {
     const sec = Math.min(Math.max(Number(req.query.s) || 10, 1), 600)
     const startedAt = Date.now()
+    // hb=1 → 每 10 秒吐一个空格。这一位决定了整个架构往哪走：
+    // 平台卡的若是「连接空闲太久」，心跳能救，改动小；若卡的是「请求总时长」，心跳无用，只能换平台。
+    // 空格是故意选的——JSON.parse 容忍前导空白，所以末尾直接追加真正的 JSON body 就能被正常解析，
+    // 不用改 content-type、不用发明新协议。
+    const heartbeat = req.query.hb === '1'
+    let timer = null
+    if (heartbeat) {
+      res.set('Content-Type', 'application/json')
+      res.flushHeaders()
+      timer = setInterval(() => res.write(' '), 10_000)
+    }
     await new Promise((r) => setTimeout(r, sec * 1000))
-    res.json({ ok: true, requested_sec: sec, actual_ms: Date.now() - startedAt })
+    if (timer) clearInterval(timer)
+    const payload = { ok: true, requested_sec: sec, heartbeat, actual_ms: Date.now() - startedAt }
+    if (heartbeat) res.end(JSON.stringify(payload))
+    else res.json(payload)
   })
 }
 

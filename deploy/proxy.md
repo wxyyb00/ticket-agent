@@ -30,26 +30,59 @@ PARSE_PROXY_URL=https://你的代理域名
 
 代理**无状态、不需要持久磁盘**，所以 Render 免费层那个致命短板（无盘、重启丢数据）对它不适用。
 
+> ### 🛑 第 0 步：先去两个控制台设消费上限
+>
+> **在部署之前做，不是之后。** 一旦代理有了公网地址，你的 Key 就在替所有人付钱了。
+>
+> - 百炼（阿里云）→ 费用中心 → 设一个你能承受的月度预算 + 告警
+> - 火山方舟 → 费用中心 → 同上
+>
+> 代码里的配额（每装机 30/天、全局 1500/天）**挡不住蓄意刷量**：装机 ID 是客户端生成的
+> 匿名 UUID，刷新零成本；计数在内存里，免费层一休眠就归零。
+> **控制台那个数字是唯一硬兜底**，别指望代码。
+
 1. 把仓库推到 GitHub
 2. Render → New → Web Service → 连 GitHub 仓库（之后每次 push 自动重新部署）
 3. 配置：
    - Build Command: `npm ci`
    - Start Command: `npm run proxy`
    - Instance Type: Free
-4. Environment 里加：
+4. Environment 里加（**以本机 `.env` 实际在用的值为准**，下面的模型是 2026-08 实测选型）：
 
-   | Key | Value |
-   |---|---|
-   | `BAILIAN_API_KEY` | 你的百炼 Key |
-   | `PARSE_MODEL` | `bailian/qwen-vl-max` |
-   | `POSTER_MODEL` | `bailian/qwen3-vl-plus` |
-   | `LLM_TIMEOUT_MS` | `600000` |
-   | `PROXY_PER_INSTALL_DAILY` | `30` |
-   | `PROXY_GLOBAL_DAILY` | `1500` |
-   | `PROXY_PORT` | `10000`（Render 的默认端口） |
+   | Key | Value | 为什么是这个值 |
+   |---|---|---|
+   | `BAILIAN_API_KEY` | 你的百炼 Key | 报价表解析 |
+   | `ARK_API_KEY` | 你的火山方舟 Key | 海报解析 |
+   | `PARSE_MODEL` | `bailian/qwen3-vl-flash-2026-01-22` | 长表实测 102/102、184s |
+   | `POSTER_MODEL` | `ark/<你的方舟视觉接入点ID>` | 海报判色豆包碾压 qwen（80.2% vs 11.6%） |
+   | `PARSE_MAX_TOKENS` | `16000` | **别省这条**，见下 |
+   | `LLM_TIMEOUT_MS` | `900000` | 海报实测最长 554s，留足余量 |
+   | `PROXY_PER_INSTALL_DAILY` | `30` | |
+   | `PROXY_GLOBAL_DAILY` | `1500` | |
+   | `PROXY_PORT` | `10000` | Render 的默认端口 |
+
+   `BAILIAN_BASE_URL` / `ARK_BASE_URL` 不用设，代码里的默认值就是对的。
 
    ⚠️ `PROXY_PORT` **必须显式设**。代理**故意不回退到 `PORT`**——本地 `.env` 里的 `PORT`
    是主服务(8788)的，回退会让 `npm run proxy` 悄悄抢占主服务端口（实测踩过）。
+
+   ⚠️ `PARSE_MAX_TOKENS` 漏设不会报错，只会让**长表悄悄被截断**（102 行的表只读回 29~36 行，
+   还是「成功」状态）。代码默认已经是 16000，这里显式写一遍是为了防止有人改默认值时忘了代理。
+
+   ⚠️ **别用 `bailian/qwen3-vl-plus`**（旧版文档推荐过）——实测已 403 `Free quota exhausted`。
+
+### ❓ 唯一没验证过的假设：Render 边缘会不会掐断长请求
+
+代理是**同步**转发的：用户本机 → 代理 → 模型，一个 HTTP 请求要挂 1~9 分钟
+（报价表 184s，海报最长实测 554s）。异步任务层在用户本机，帮不到这一段。
+
+Render 官方文档没写清楚 web service 的单请求上限，社区说法从 30s 到 100 分钟都有，**没有可信定论**。
+所以部署后的第一件事必须是**用真海报走一次完整解析**——那是最长的请求，它过了就都过了。
+
+如果真被掐断（表现为几十秒后 502/504，而本地同一张图正常）：
+
+- 换 **阿里云函数计算**（单次最长 24h，默认域名调 API 不用备案）——已调研过，是现成的退路
+- 或者给代理也加一层任务号（会破坏「无状态」这条设计约束，不到万不得已别走）
 
 ### 免费层的两个已知代价
 

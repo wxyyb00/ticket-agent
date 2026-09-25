@@ -1,3 +1,5 @@
+
+
 <div align="center">
 
 # 🎫 抢票比价 · 黄牛票性价比助手
@@ -257,7 +259,7 @@ npm run proxy           # 本地 :8790
 ## ✅ 验证
 
 ```bash
-npm test          # 402 个用例必须全绿，不打网络
+npm test          # 402 个用例必须全绿，不打网络，也不需要 API Key
 npm run build     # vite 生产构建
 npm run dev       # 起后端 8788 + 前端 5174 人工走查
 ```
